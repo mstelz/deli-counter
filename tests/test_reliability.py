@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -97,14 +98,20 @@ class StoreTests(unittest.TestCase):
 
 
 class MemoryTests(unittest.TestCase):
+    def test_equal_pids_in_other_namespace_keep_their_full_reservation(self):
+        active = [dict(pid=2, pid_namespace=ns, memory=200) for ns in ('local', 'foreign')]
+        machine = dict(mem_total=1000, mem_avail=350)
+        self.assertEqual(scheduler.memory_reason(100, active, machine, {('local', 2): 200}),
+                         'waiting for available memory')
+
     def test_reservations_prevent_combined_overcommit(self):
         reason = scheduler.memory_reason(500, [dict(pid=1, memory=500)], dict(mem_total=1000, mem_avail=1000), {})
         self.assertIn('reservations', reason)
 
     def test_external_pressure_and_unrealized_peaks(self):
         active = [dict(pid=1, memory=400)]
-        self.assertIn('available', scheduler.memory_reason(200, active, dict(mem_total=1000, mem_avail=500), {1: 100}))
-        self.assertEqual(scheduler.memory_reason(200, active, dict(mem_total=1000, mem_avail=500), {1: 400}), '')
+        self.assertIn('available', scheduler.memory_reason(200, active, dict(mem_total=1000, mem_avail=500), {(None, 1): 100}))
+        self.assertEqual(scheduler.memory_reason(200, active, dict(mem_total=1000, mem_avail=500), {(None, 1): 400}), '')
 
 
 class QueueTests(unittest.TestCase):
@@ -159,6 +166,19 @@ class QueueTests(unittest.TestCase):
                 pass
         return result
 
+    def job_path(self, pid):
+        for path in self.queue.glob('job-*.json'):
+            try:
+                if json.loads(path.read_text())['pid'] == pid:
+                    return path
+            except (OSError, ValueError):
+                pass
+        return None
+
+    def wait_path(self, pid, suffix):
+        job = self.job_path(pid)
+        return job.with_name(f'wait-{job.stem[4:]}.{suffix}') if job else None
+
     def active(self):
         return [j for j in self.jobs() if j['active']]
 
@@ -178,7 +198,7 @@ class QueueTests(unittest.TestCase):
         self.wait_for(lambda: len(self.jobs()) == 4)
         dead.kill()
         dead.communicate()
-        self.wait_for(lambda: not (self.queue / f'job-{dead.pid}.json').exists())
+        self.wait_for(lambda: self.job_path(dead.pid) is None)
         self.release('a')
         self.finish(first)
         self.wait_for(lambda: any(j['pid'] == second.pid for j in self.active()))
@@ -188,15 +208,117 @@ class QueueTests(unittest.TestCase):
         self.finish(third)
         self.assertEqual(self.jobs(), [])
 
+    def namespace_runner(self, name, namespace, job_id=''):
+        cwd = self.root / name
+        cwd.mkdir(exist_ok=True)
+        # Mock the namespace-local identity at construction. Real processes hold real
+        # kernel locks on the same disposable queue, without requiring unshare.
+        workload = """import time
+from pathlib import Path
+Path('started').touch()
+deadline = time.monotonic() + 15
+while not Path('release').exists() and time.monotonic() < deadline:
+    time.sleep(.02)
+"""
+        code = f"""
+import os, runpy, sys, uuid
+from unittest.mock import patch
+module = runpy.run_path({str(ROOT / 'deli-scheduler')!r})
+scheduler = module['Scheduler']
+inspector = module['load_inspect']()
+with patch.object(os, 'getpid', return_value=2), patch.object(inspector.dc, 'pid_namespace', return_value=sys.argv[2]), patch.dict(scheduler.__init__.__globals__, load_inspect=lambda: inspector):
+    if sys.argv[3]:
+        uuid.uuid4 = lambda: uuid.UUID(sys.argv[3])
+    job = scheduler('run', sys.argv[1], 'off', [sys.executable, '-c', {workload!r}])
+try:
+    sys.exit(job.run())
+except FileExistsError:
+    sys.exit(2)
+"""
+        child = subprocess.Popen([sys.executable, '-c', code, name, namespace, job_id],
+                                 cwd=cwd, env=self.env, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True)
+        self.children.append(child)
+        return child
+
+    def test_concurrent_equal_namespace_pids(self):
+        # An interrupted initializer can leave empty metadata with no owner.
+        self.queue.mkdir()
+        stale = self.queue / 'job-interrupted.json'
+        stale.touch()
+        first = self.namespace_runner('a', 'pid:[101]')
+        self.wait_for(lambda: (self.root / 'a' / 'started').exists())
+        second = self.namespace_runner('b', 'pid:[102]')
+        self.wait_for(lambda: bool(list(self.queue.glob('wait-*.reason'))))
+        self.assertFalse(stale.exists())
+        self.assertEqual([j['pid'] for j in self.jobs()], [2, 2])
+        self.assertEqual(len(self.active()), 1)
+        status = subprocess.check_output([str(ROOT / 'deli'), '--status'], env=self.env, text=True)
+        self.assertIn(' · b · ', status)
+        with patch.object(inspect.dc, 'QUEUE_DIR', str(self.queue)), patch.object(inspect.dc, 'SLOTS_FILE', str(self.queue / 'slots')):
+            snap = inspect.dc.Sampler().sample()
+        self.assertEqual(snap.slots[1].label, 'a')
+        self.assertEqual(snap.waiting[0].label, 'b')
+        self.assertEqual(snap.waiting[0].reason, 'waiting for a slot')
+        self.release('a')
+        self.finish(first)
+        self.wait_for(lambda: (self.root / 'b' / 'started').exists())
+        self.release('b')
+        self.finish(second)
+        self.assertEqual(list(self.queue.glob('job-*')), [])
+
+    def test_existing_lease_cannot_be_truncated_or_removed(self):
+        first = self.namespace_runner('a', 'pid:[101]')
+        self.wait_for(lambda: (self.root / 'a' / 'started').exists())
+        job = self.job_path(2)
+        original = job.read_bytes()
+        conflicting = self.namespace_runner('b', 'pid:[102]', job.stem[4:])
+        self.finish(conflicting, 2)
+        self.assertEqual(job.read_bytes(), original)
+        self.release('a')
+        self.finish(first)
+
+    def test_shell_fallback_waits_and_shares_checkout_and_slot_locks(self):
+        shell = self.root / 'deli'
+        shutil.copy2(ROOT / 'deli', shell)
+        self.queue.mkdir()
+        stale = self.queue / 'shell-wait-abandoned'
+        stale.write_text('abandoned shell waiter\n')
+        first = self.blocked('a')
+        self.wait_for(lambda: len(self.active()) == 1)
+        self.assertFalse(stale.exists())
+        other = self.root / 'b'
+        other.mkdir()
+        for cwd, label in ((self.root / 'a', 'shell checkout'), (other, 'shell slot')):
+            child = subprocess.Popen([str(shell), '--label', label, '--', 'true'],
+                                     cwd=cwd, env=self.env, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, text=True)
+            self.children.append(child)
+
+        def shell_status():
+            return subprocess.check_output([str(ROOT / 'deli'), '--status'], env=self.env, text=True)
+
+        self.wait_for(lambda: all(label in shell_status() for label in ('shell checkout', 'shell slot')))
+        status = shell_status()
+        self.assertIn('(checkout)', next(line for line in status.splitlines() if 'shell checkout' in line))
+        self.assertTrue(all(child.poll() is None for child in self.children))
+        self.release('a')
+        self.finish(first)
+        for child in self.children[1:]:
+            self.finish(child)
+        self.assertFalse(list(self.queue.glob('shell-wait-*')))
+
     def test_checkout_serialization_and_cancelled_waiter(self):
         first = self.blocked('same')
         self.wait_for(lambda: len(self.active()) == 1)
         second = self.start('same', 'pass')
-        self.wait_for(lambda: (self.queue / f'wait-{second.pid}.reason').exists())
+        self.wait_for(lambda: self.job_path(second.pid) is not None)
+        reason = self.wait_path(second.pid, 'reason')
+        self.wait_for(lambda: reason.exists())
         self.assertEqual(len(self.active()), 1)
         second.terminate()
         self.finish(second, 143)
-        self.assertFalse((self.queue / f'wait-{second.pid}.info').exists())
+        self.assertFalse(reason.with_suffix('.info').exists())
         self.release('same')
         self.finish(first)
 
@@ -283,7 +405,7 @@ sys.exit(m.Scheduler('run', '', 'off', sys.argv[1:]).run())
             self.wait_for(lambda: len(self.jobs()) == n + 1)
             if n < 3:
                 self.wait_for(lambda: len(self.active()) == n + 1)
-        reason = self.queue / f'wait-{children[3].pid}.reason'
+        reason = self.wait_path(children[3].pid, 'reason')
         self.wait_for(lambda: reason.exists() and 'memory reservations' in reason.read_text())
         self.assertEqual(len(self.active()), 3)
         self.release('0')
@@ -307,7 +429,7 @@ sys.exit(m.Scheduler('run', '', 'off', sys.argv[1:]).run())
         self.wait_for(lambda: len(self.jobs()) == 2)
         self.assertEqual(self.active()[0]['lane'], 'light')
         self.assertFalse(list(self.queue.glob('slot-*.info')))
-        self.wait_for(lambda: (self.queue / f'wait-{b.pid}.reason').exists())
+        self.wait_for(lambda: self.wait_path(b.pid, 'reason').exists())
         with patch.object(inspect.dc, 'QUEUE_DIR', str(self.queue)), patch.object(inspect.dc, 'SLOTS_FILE', str(self.queue / 'slots')):
             snap = inspect.dc.Sampler().sample()
             self.assertEqual(len(snap.light), 1)

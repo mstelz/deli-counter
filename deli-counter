@@ -3,16 +3,16 @@
 
 deli keeps its state as plain files in $DELI_QUEUE_DIR (default /tmp/deli-queue):
   slot-N.info    "pid P · label · HH:MM:SS · command" while slot N is running, empty when free
-  wait-P.info    the same line for a queued run, suffixed " (checkout)" when it waits on its
+  wait-ID.info   the same line for a queued run, suffixed " (checkout)" when it waits on its
                  own checkout's lock rather than on a machine-wide slot
   slots          the live slot count, if set; deli re-reads it on every poll
 Two on/off toggles live in $DELI_STATE_DIR (default ~/.local/state/deli), next to the command
 profiles, so they survive a reboot:
   skip-light     commands measured light on this machine run without waiting for a slot
   auto-measure   every run through the queue is measured, so profiles build up by themselves
-A killed run can leave either file behind, so an entry counts only while its pid is alive and
-is still a deli process. The dashboard never touches the locks. The only things it writes are
-the slots file and the two toggles, when you change them.
+A killed run can leave metadata behind. The dashboard checks queue leases for new
+entries and uses process liveness for older entries. It writes the slots file and
+the two toggles when you change them.
 
 Beyond what `deli --status` prints, it measures real run and wait times, the CPU and
 memory of each run's whole process tree, machine load and memory, and a history of runs that
@@ -25,6 +25,7 @@ Keys:  ? help · q quit · r refresh now · + / - slot count · [ / ] refresh in
 """
 
 import argparse
+import fcntl
 import glob
 try:
     import curses
@@ -270,10 +271,33 @@ class Entry:
     cpu: float = 0.0  # percent of one core
     rss: int = 0
     nprocs: int = 0
+    job_id: str = ""
+
+
+def pid_namespace():
+    if not LINUX:
+        return "local"
+    try:
+        if os.readlink("/proc/self") == str(os.getpid()):
+            return os.readlink("/proc/self/ns/pid")
+    except OSError:
+        pass
+    return None
+
+
+def lease_held(path):
+    try:
+        with open(path) as handle:
+            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        pass
+    return False
 
 
 def parse_info(text):
-    """'pid P · label · HH:MM:SS · command' -> (pid, label, command, checkout)."""
+    """Read queue descriptions with optional job identity and PID namespace."""
     parts = text.strip().split(" · ", 3)
     if len(parts) < 4 or not parts[0].startswith("pid "):
         return None
@@ -281,10 +305,12 @@ def parse_info(text):
     if cmd.endswith(" (checkout)"):
         cmd, checkout = cmd[: -len(" (checkout)")], True
     try:
-        pid = int(parts[0][4:])
+        pid, *identity = parts[0][4:].split()
+        pid = int(pid)
     except ValueError:
         return None
-    return pid, parts[1], cmd, checkout
+    job_id, namespace = identity if len(identity) == 2 else ("", "")
+    return pid, parts[1], cmd, checkout, job_id, namespace
 
 
 def read_file(path):
@@ -357,7 +383,7 @@ class Snapshot:
 class Sampler:
     prev_cpu: dict = field(default_factory=dict)
     prev_at: float = 0.0
-    running: dict = field(default_factory=dict)  # deli pid -> Entry, to detect finishes
+    running: dict = field(default_factory=dict)  # job identity -> Entry, to detect finishes
     history: deque = field(default_factory=lambda: deque(maxlen=500))
     finished: int = 0  # total ever added to history, so a view can tell how many are new
 
@@ -382,50 +408,67 @@ class Sampler:
             direct = [procs[c].start for c in kids.get(e.pid, ()) if c in procs]
             e.run_start = min(direct) if direct else now
 
+        namespace = pid_namespace()
+
+        def entry(path, *, slot=0, waiting=False, shell_wait=False):
+            info = parse_info(read_file(path))
+            if not info:
+                return None
+            pid, label, cmd, checkout, job_id, job_namespace = info
+            visible = (not job_id or job_namespace == namespace) and pid in procs and is_deli(pid, procs)
+            if job_id:
+                if shell_wait:
+                    lease = path
+                elif job_id.startswith("shell-"):
+                    lease = os.path.join(QUEUE_DIR, f"slot-{slot}.lock")
+                else:
+                    lease = os.path.join(QUEUE_DIR, f"job-{job_id}.json")
+                if not lease_held(lease):
+                    return None
+            elif not visible:
+                return None
+            try:
+                written = os.stat(path).st_mtime
+            except OSError:
+                return None
+            e = Entry(pid, label, cmd, procs[pid].start if visible else written,
+                      slot=slot, checkout_wait=checkout, job_id=job_id)
+            if visible:
+                e.checkout = checkout_of(pid) or ""
+                if not waiting:
+                    measure(e)
+            elif not waiting:
+                e.run_start = written
+            return e
+
         nslots = slot_limit()
         slots = {}
         for i in range(1, max(nslots, highest_slot()) + 1):
-            info = parse_info(read_file(os.path.join(QUEUE_DIR, f"slot-{i}.info")))
-            if info and info[0] in procs and is_deli(info[0], procs):
-                pid, label, cmd, _ = info
-                e = Entry(pid, label, cmd, procs[pid].start, slot=i, checkout=checkout_of(pid) or "")
-                measure(e)
+            e = entry(os.path.join(QUEUE_DIR, f"slot-{i}.info"), slot=i)
+            if e or i <= nslots:
                 slots[i] = e
-            elif i <= nslots:
-                slots[i] = None
 
         light = []
         for path in glob.glob(os.path.join(QUEUE_DIR, 'light-*.info')):
-            info = parse_info(read_file(path))
-            if info and info[0] in procs and is_deli(info[0], procs):
-                pid, label, cmd, _ = info
-                e = Entry(pid, label, cmd, procs[pid].start, checkout=checkout_of(pid) or "")
-                measure(e)
+            e = entry(path)
+            if e:
                 light.append(e)
         waiting = []
-        try:
-            names = os.listdir(QUEUE_DIR) if ok else []
-        except OSError:
-            names = []
-        for name in names:
-            if not (name.startswith("wait-") and name.endswith(".info")):
-                continue
-            info = parse_info(read_file(os.path.join(QUEUE_DIR, name)))
-            if not info or info[0] not in procs or not is_deli(info[0], procs):
-                continue
-            pid, label, cmd, checkout = info
-            if any(s and s.pid == pid for s in slots.values()):
-                continue  # between taking a slot and removing its wait file
-            e = Entry(pid, label, cmd, procs[pid].start, checkout_wait=checkout,
-                      checkout=checkout_of(pid) or "")
-            e.reason = read_file(os.path.join(QUEUE_DIR, f"wait-{pid}.reason")).strip()
-            if checkout:
-                e.blocked_by = next((s.slot for s in slots.values()
-                                     if s and s.checkout and s.checkout == e.checkout), 0)
-            waiting.append(e)
+        for pattern in ("wait-*.info", "shell-wait-*"):
+            for path in glob.glob(os.path.join(QUEUE_DIR, pattern)):
+                shell_wait = pattern == "shell-wait-*"
+                e = entry(path, waiting=True, shell_wait=shell_wait)
+                if not e or any(s and (s.job_id or s.pid) == (e.job_id or e.pid) for s in slots.values()):
+                    continue
+                if not shell_wait:
+                    e.reason = read_file(os.path.join(QUEUE_DIR, f"wait-{e.job_id or e.pid}.reason")).strip()
+                if e.checkout_wait:
+                    e.blocked_by = next((s.slot for s in slots.values()
+                                         if s and s.checkout and s.checkout == e.checkout), 0)
+                waiting.append(e)
         waiting.sort(key=lambda e: e.submitted)
 
-        live = {e.pid: e for e in list(slots.values()) + light if e}
+        live = {e.job_id or e.pid: e for e in list(slots.values()) + light if e}
         for pid, e in self.running.items():
             if pid not in live:
                 self.history.appendleft((now, e))
@@ -754,7 +797,7 @@ class FinishedView:
         out = []  # (item index, row)
         for n, (ended, e) in enumerate(history):
             out.append((n, finished_row(ended, e)))
-            if (e.pid, ended) in self.expanded:
+            if (e.job_id or e.pid, ended) in self.expanded:
                 out += [(n, r) for r in finished_detail(ended, e)]
         return out
 
@@ -959,7 +1002,7 @@ def run_curses(stdscr, interval, demo=False):
             elif key in (10, 13, curses.KEY_ENTER) and sampler.history:
                 view.cursor = max(0, min(view.cursor, len(sampler.history) - 1))
                 ended, e = sampler.history[view.cursor]
-                view.expanded ^= {(e.pid, ended)}
+                view.expanded ^= {(e.job_id or e.pid, ended)}
         if refresh or time.time() >= next_at:
             snap = sampler.sample()
             view.follow_new(sampler)

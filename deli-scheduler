@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 
 
 def load_inspect():
@@ -49,7 +50,8 @@ def memory_reason(required, active, machine, rss, fraction=0.9):
     reserved = sum(job['memory'] for job in active)
     if required + reserved > budget:
         return 'waiting for memory reservations'
-    growth = sum(max(0, job['memory'] - rss.get(job['pid'], 0)) for job in active)
+    growth = sum(max(0, job['memory'] - rss.get((job.get('pid_namespace'), job['pid']), 0))
+                 for job in active)
     if required + growth + (total - budget) > available:
         return 'waiting for available memory'
     return ''
@@ -63,13 +65,16 @@ class Scheduler:
         self.root.mkdir(parents=True, exist_ok=True)
         self.mode, self.argv = mode, argv
         self.pid = os.getpid()
+        self.pid_namespace = self.dc.pid_namespace()
+        self.job_id = uuid.uuid4().hex
+        self.lease = None
         self.child = None
         self.cancelled = 0
         self.held = []
         self.info = None
-        self.jobfile = self.root / f'job-{self.pid}.json'
-        self.waitfile = self.root / f'wait-{self.pid}.info'
-        self.reasonfile = self.root / f'wait-{self.pid}.reason'
+        self.jobfile = self.root / f'job-{self.job_id}.json'
+        self.waitfile = self.root / f'wait-{self.job_id}.info'
+        self.reasonfile = self.root / f'wait-{self.job_id}.reason'
         self.period = float(os.environ.get('DELI_QUEUE_POLL_SECONDS', '5'))
         self.light_limit = int(os.environ.get('DELI_LIGHT_SLOTS', '2'))
         self.fraction = float(os.environ.get('DELI_MEMORY_FRACTION', '0.9'))
@@ -81,7 +86,8 @@ class Scheduler:
         except (OSError, subprocess.CalledProcessError):
             checkout = os.getcwd()
         self.checkout = self.root / ('worktree-' + hashlib.sha1(checkout.encode()).hexdigest()[:12] + '.lock')
-        self.desc = f'pid {self.pid} · {label or os.path.basename(checkout)} · {time.strftime("%H:%M:%S")} · {shlex.join(argv)}'
+        identity = f"pid {self.pid} {self.job_id} {self.pid_namespace or '-'}"
+        self.desc = f'{identity} · {label or os.path.basename(checkout)} · {time.strftime("%H:%M:%S")} · {shlex.join(argv)}'
         runs = []
         try:
             _, runs = self.inspect.lookup(argv)
@@ -115,29 +121,33 @@ class Scheduler:
         return True
 
     def jobs(self):
-        # Also clean metadata from interrupted shell-only clients.
-        for path in self.root.glob('wait-*.info'):
+        # Shell wait records carry their own flock and are published under admission.lock.
+        for path in self.root.glob('shell-wait-*'):
             try:
-                os.kill(int(path.stem[5:]), 0)
-            except PermissionError:
-                continue
-            except ProcessLookupError:
-                path.unlink(missing_ok=True)
-                path.with_suffix('.reason').unlink(missing_ok=True)
+                with open(path, 'r+') as handle:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    path.unlink(missing_ok=True)
+            except (FileNotFoundError, BlockingIOError):
+                pass
         jobs = []
+        # Readers and writers hold admission.lock, including during lease initialization.
         for path in self.root.glob('job-*.json'):
             if path == self.jobfile:
                 continue
             # A lease on the metadata file avoids mistaking a reused PID for a live job.
-            with open(path, 'r+') as handle:
+            try:
+                handle = open(path, 'r+')
+            except FileNotFoundError:
+                continue
+            with handle:
                 try:
                     fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
                     jobs.append(json.load(handle))
                     continue
-            pid = path.stem[4:]
-            path.unlink()
-            for suffix in (f'wait-{pid}.info', f'wait-{pid}.reason', f'light-{pid}.info'):
+            job_id = path.stem[4:]
+            path.unlink(missing_ok=True)
+            for suffix in (f'wait-{job_id}.info', f'wait-{job_id}.reason', f'light-{job_id}.info'):
                 (self.root / suffix).unlink(missing_ok=True)
         return jobs
 
@@ -175,16 +185,17 @@ class Scheduler:
             return self.admit_and_run()
         finally:
             try:
-                with locked(self.root / 'admission.lock'):
-                    for path in (self.jobfile, self.waitfile, self.reasonfile, self.info):
-                        if path is not None:
-                            path.unlink(missing_ok=True)
+                if self.lease is not None:
+                    with locked(self.root / 'admission.lock'):
+                        for path in (self.jobfile, self.waitfile, self.reasonfile, self.info):
+                            if path is not None:
+                                path.unlink(missing_ok=True)
             except OSError as e:
                 print(f'deli: could not clean queue metadata: {e}', file=sys.stderr)
             finally:
                 for handle in self.held:
                     handle.close()
-                if hasattr(self, 'lease'):
+                if self.lease is not None:
                     self.lease.close()
 
     def admit_and_run(self):
@@ -195,9 +206,10 @@ class Scheduler:
         lane = 'light' if self.light else 'slot'
         with locked(self.root / 'admission.lock'):
             ticket = max((j['ticket'] for j in self.jobs()), default=0) + 1
-            self.lease = open(self.jobfile, 'w+')
-            fcntl.flock(self.lease, fcntl.LOCK_EX)
-            job = dict(pid=self.pid, ticket=ticket, lane=lane, active=False,
+            # Exclusive creation cannot truncate an existing lease or wait on one.
+            self.lease = open(self.jobfile, 'x+')
+            fcntl.flock(self.lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            job = dict(pid=self.pid, pid_namespace=self.pid_namespace, ticket=ticket, lane=lane, active=False,
                        ready=False, checkout=str(self.checkout), memory=self.memory)
             self.save_job(job)
         self.waitfile.write_text(self.desc + ' (checkout)\n')
@@ -225,7 +237,12 @@ class Scheduler:
                 elif self.check_memory:
                     procs = self.dc.read_procs()
                     kids = self.dc.children_map(procs)
-                    rss = {j['pid']: sum(procs[p].rss for p in self.dc.tree(j['pid'], kids) if p in procs) for j in active}
+                    rss = {
+                        (self.pid_namespace, j['pid']): sum(
+                            procs[p].rss for p in self.dc.tree(j['pid'], kids) if p in procs
+                        )
+                        for j in active if self.pid_namespace and j.get('pid_namespace') == self.pid_namespace
+                    }
                     reason = memory_reason(self.memory, active, self.dc.machine(), rss, self.fraction)
                 if not reason:
                     # Slot locks also honor commands started by older shell-only clients.
@@ -234,7 +251,7 @@ class Scheduler:
                     candidates = range(1, limit + 1) if occupied < limit else ()
                     for n in candidates:
                         if self.acquire(self.root / f'{lane}-{n}.lock'):
-                            self.info = self.root / (f'light-{self.pid}.info' if self.light else f'slot-{n}.info')
+                            self.info = self.root / (f'light-{self.job_id}.info' if self.light else f'slot-{n}.info')
                             job['active'] = True
                             self.save_job(job)
                             self.info.write_text(self.desc + '\n')
