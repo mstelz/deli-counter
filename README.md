@@ -234,14 +234,19 @@ shorter than a second or so.
 
 Everything is plain files in `/tmp/deli-queue`. Each slot is a lock file (`slot-1.lock`, ...)
 that a run holds with `flock` while its command runs, plus an info file saying who has it.
-Waiting runs write a `wait-<pid>.info` file and check admission every few seconds. With Python,
-`job-<pid>.json` files hold tickets and memory reservations, guarded by an admission lock.
-Each live job holds a lock on its metadata; unlocked files are removed as stale, so PID reuse
-cannot keep an abandoned ticket alive. Wait reasons live in `wait-<pid>.reason`; active light
-runs have their own allowance locks and `light-<pid>.info` files. The slot count is in `slots`. The dashboard reads those files plus process info
-(`/proc` on Linux, `ps` and `lsof` on macOS), and the only things it ever writes are the `slots`
-file and the two toggle files. Command profiles live apart from the queue, in
-`~/.local/state/deli`, because they must outlast a reboot.
+The Python scheduler uses a random job ID for `job-<id>.json`, `wait-<id>.info`,
+`wait-<id>.reason`, and `light-<id>.info`. The metadata stores tickets and memory reservations,
+and a live job holds an exclusive lease on its metadata file. Creation and updates run under
+the admission lock. The shell fallback uses a leased `shell-wait-*` file and shares the same
+checkout and slot locks. Both types of wait records can be tracked across Linux PID namespaces.
+Process measurements depend on the reader's PID namespace. Memory admission counts the full
+reservation for jobs whose process trees it cannot identify safely.
+
+Drain running and queued commands before upgrading or rolling back between PID-based and
+job-ID-based queue versions. Once the queue is idle, clear abandoned job, wait, and light
+metadata from the outgoing version. Keep the queue directory and the shared lock files in place.
+Command profiles live apart from the queue in `~/.local/state/deli`, because they must outlast a
+reboot.
 
 ## Reliability checks
 

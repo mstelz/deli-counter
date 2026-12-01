@@ -81,8 +81,28 @@ slot_count() {
   echo "$n"
 }
 
+queue_entry_live() {
+  local id="$1"
+  if [[ "$id" =~ ^[0-9]+$ ]]; then
+    if [ -f "$QUEUE_DIR/job-$id.json" ]; then
+      lease_held "$QUEUE_DIR/job-$id.json"
+    else
+      kill -0 "$id" 2>/dev/null
+    fi
+  else
+    lease_held "$QUEUE_DIR/job-$id.json"
+  fi
+}
+
+lease_held() {
+  local rc=0
+  # Open read-only so probing status cannot recreate an entry being removed.
+  { flock -n -s 3 || rc=$?; } 2>/dev/null 3<"$1" || return 1
+  [ "$rc" -eq 1 ]
+}
+
 status() {
-  local f i busy n
+  local f i busy n w_id
   SLOTS="$(slot_count)"
   echo "skip-light: $(toggle skip-light) · auto-measure: $(toggle auto-measure)"
   echo "slots ($SLOTS):"
@@ -107,17 +127,24 @@ status() {
   echo "light runs:"
   for f in "$QUEUE_DIR"/light-*.info; do
     [ -s "$f" ] || continue
-    w_pid="$(basename "$f" .info | sed 's/^light-//')"
-    kill -0 "$w_pid" 2>/dev/null && echo "  $(cat "$f")"
+    w_id="${f##*/light-}"; w_id="${w_id%.info}"
+    if queue_entry_live "$w_id"; then
+      sed 's/^/  /' "$f" 2>/dev/null || true
+    fi
   done
   echo "waiting:"
   for f in "$QUEUE_DIR"/wait-*.info; do
     [ -e "$f" ] || continue
-    # A waiter that was killed leaves its file behind; show only live ones.
-    w_pid="$(basename "$f" .info | sed 's/^wait-//')"
-    if kill -0 "$w_pid" 2>/dev/null; then
-      echo "  $(cat "$f")"
-      [ ! -f "$QUEUE_DIR/wait-$w_pid.reason" ] || cat "$QUEUE_DIR/wait-$w_pid.reason"
+    w_id="${f##*/wait-}"; w_id="${w_id%.info}"
+    if queue_entry_live "$w_id"; then
+      sed 's/^/  /' "$f" 2>/dev/null || true
+      cat "$QUEUE_DIR/wait-$w_id.reason" 2>/dev/null || true
+    fi
+  done
+  for f in "$QUEUE_DIR"/shell-wait-*; do
+    [ -s "$f" ] || continue
+    if lease_held "$f"; then
+      sed 's/^/  /' "$f" 2>/dev/null || true
     fi
   done
 }
@@ -189,9 +216,23 @@ WORKTREE="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 # sha1sum on Linux, shasum on macOS: the same SHA-1, so a checkout's lock name matches on both.
 if command -v sha1sum >/dev/null; then HASH=sha1sum; else HASH=shasum; fi
 WT_KEY="$(printf '%s' "$WORKTREE" | "$HASH" | cut -c1-12)"
-DESC="pid $$ · ${LABEL:-$(basename "$WORKTREE")} · $(date +%H:%M:%S) · $*"
-WAIT_FILE="$QUEUE_DIR/wait-$$.info"
+# Publish the wait file and take its lease while holding the scheduler's admission lock.
+# Keep the inode until exit so a lock probe can distinguish live and abandoned shell waiters.
+exec 6>>"$QUEUE_DIR/admission.lock"
+flock 6
+WAIT_FILE="$(mktemp "$QUEUE_DIR/shell-wait-XXXXXXXX")"
 trap 'rm -f "$WAIT_FILE"' EXIT
+exec 7<>"$WAIT_FILE"
+flock -n 7
+exec 6>&-
+NAMESPACE=local
+if [ "$(uname -s)" = Linux ]; then
+  NAMESPACE=-
+  if [ "$(readlink "/proc/$$/ns/pid" 2>/dev/null || true)" = "$(readlink /proc/self/ns/pid 2>/dev/null || true)" ]; then
+    NAMESPACE="$(readlink /proc/self/ns/pid 2>/dev/null || echo -)"
+  fi
+fi
+DESC="pid $$ shell-${WAIT_FILE##*-} $NAMESPACE · ${LABEL:-$(basename "$WORKTREE")} · $(date +%H:%M:%S) · $*"
 
 # Measured light on this machine: skip the slot (but not the checkout lock, below).
 LIGHT=""
@@ -211,7 +252,7 @@ if [ -n "$LIGHT" ]; then
   echo "deli: light on this machine (${LIGHT#*	}); running without a slot" >&2
   rm -f "$WAIT_FILE"
   set +e
-  "$INSPECT" run --quiet -- "$@" 8>&-
+  "$INSPECT" run --quiet -- "$@" 7>&- 8>&-
   rc=$?
   set -e
   exit "$rc"
@@ -231,9 +272,9 @@ while :; do
       set +e
       # The child must not inherit the locks, or a daemon it leaves behind would hold them.
       case "$MODE" in
-        inspect) "$INSPECT" run -- "$@" 8>&- 9>&- ;;
-        measure) "$INSPECT" run --quiet -- "$@" 8>&- 9>&- ;;
-        *) "$@" 8>&- 9>&- ;;
+        inspect) "$INSPECT" run -- "$@" 7>&- 8>&- 9>&- ;;
+        measure) "$INSPECT" run --quiet -- "$@" 7>&- 8>&- 9>&- ;;
+        *) "$@" 7>&- 8>&- 9>&- ;;
       esac
       rc=$?
       set -e
