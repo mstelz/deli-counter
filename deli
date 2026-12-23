@@ -27,11 +27,21 @@
 # Each toggle is a file in $DELI_STATE_DIR (default ~/.local/state/deli), then DELI_SKIP_LIGHT /
 # DELI_AUTO_MEASURE (on or off), then the default.
 #
+# Order. Waiting commands run first come, first served within a priority (low, normal, high).
+# deli-scheduler explains the rules. A file named `paused` in the queue holds every waiter back.
+#
+# fleetctl schedules its own work and hands local commands to deli itself, so `deli -- fleetctl`
+# runs it directly, without a slot or lock.
+#
 # Runs on Linux and macOS (bash 3.2 or later). macOS needs flock: `brew install flock`.
 #
 # Usage:
-#   deli [--label <text>] -- <command> [args...]
+#   deli [--label <text>] [--priority low|normal|high] -- <command> [args...]
 #   deli --status
+#   deli --move <job> top|up|down|bottom      reorder a waiting job; <job> is a pid or job ID
+#   deli --set-priority <job> low|normal|high
+#   deli --pause [<job>]   hold one waiting job, or without <job> the whole queue. Running
+#   deli --resume [<job>]  commands are never stopped; they finish.
 #   deli --slots [N]       print, or set, the machine-wide slot count
 #   deli --skip-light [on|off]     print, or set, a toggle
 #   deli --auto-measure [on|off]
@@ -45,6 +55,7 @@ set -euo pipefail
 QUEUE_DIR="${DELI_QUEUE_DIR:-/tmp/deli-queue}"
 STATE_DIR="${DELI_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/deli}"
 SLOTS_FILE="$QUEUE_DIR/slots"
+PAUSED_FILE="$QUEUE_DIR/paused"
 POLL_SECONDS="${DELI_QUEUE_POLL_SECONDS:-5}"
 mkdir -p "$QUEUE_DIR"
 command -v flock >/dev/null || {
@@ -59,6 +70,8 @@ while [ -L "$self" ]; do
   case "$link" in /*) self="$link" ;; *) self="$(dirname "$self")/$link" ;; esac
 done
 INSPECT="$(cd "$(dirname "$self")" && pwd)/deli-inspect"
+SCHEDULER="$(dirname "$INSPECT")/deli-scheduler"
+have_scheduler() { have_inspect && [ -f "$SCHEDULER" ]; }
 have_inspect() { [ -x "$INSPECT" ] && command -v python3 >/dev/null; }
 
 # toggle skip-light|auto-measure: prints on or off. Keep in step with TOGGLES in deli-counter.
@@ -105,6 +118,7 @@ status() {
   local f i busy n w_id
   SLOTS="$(slot_count)"
   echo "skip-light: $(toggle skip-light) · auto-measure: $(toggle auto-measure)"
+  [ -e "$PAUSED_FILE" ] && echo "queue: PAUSED, nothing new starts (deli --resume)"
   echo "slots ($SLOTS):"
   # Slots above N that are still running (N was lowered) show until their command ends.
   n="$SLOTS"
@@ -133,14 +147,17 @@ status() {
     fi
   done
   echo "waiting:"
-  for f in "$QUEUE_DIR"/wait-*.info; do
+  # The scheduler prints its jobs in queue order. Without Python there is no order to show.
+  if have_scheduler; then
+    python3 "$SCHEDULER" ctl waiting || true
+  else for f in "$QUEUE_DIR"/wait-*.info; do
     [ -e "$f" ] || continue
     w_id="${f##*/wait-}"; w_id="${w_id%.info}"
     if queue_entry_live "$w_id"; then
       sed 's/^/  /' "$f" 2>/dev/null || true
       cat "$QUEUE_DIR/wait-$w_id.reason" 2>/dev/null || true
     fi
-  done
+  done; fi
   for f in "$QUEUE_DIR"/shell-wait-*; do
     [ -s "$f" ] || continue
     if lease_held "$f"; then
@@ -149,11 +166,17 @@ status() {
   done
 }
 
+usage() {
+  echo "usage: $0 [inspect] [--label <text>] [--priority low|normal|high] -- <command> [args...]" >&2
+  echo "       $0 --status   |   $0 --slots [N]   |   $0 --pause [<job>]   |   $0 --resume [<job>]" >&2
+  echo "       $0 --move <job> top|up|down|bottom   |   $0 --set-priority <job> low|normal|high" >&2
+}
+
 if [ $# -eq 0 ]; then
   if [ -t 0 ] && [ -t 1 ] && command -v deli-counter >/dev/null 2>&1; then
     exec deli-counter
   fi
-  echo "usage: $0 [inspect] [--label <text>] -- <command> [args...]   |   $0 --status   |   $0 --slots [N]" >&2
+  usage
   echo "       $0 inspect --list | --storage | --show -- <command> | --forget -- <command>" >&2
   echo "       $0 --skip-light [on|off]   |   $0 --auto-measure [on|off]" >&2
   echo "       $0 (interactive) opens the deli-counter dashboard" >&2
@@ -171,6 +194,26 @@ if [ "${1:-}" = "--slots" ]; then
 fi
 
 case "${1:-}" in
+  --pause|--resume)
+    if [ $# -lt 2 ]; then
+      if [ "$1" = --pause ]; then
+        : >"$PAUSED_FILE"
+        echo "queue: paused; running commands finish, nothing new starts until: deli --resume"
+      else
+        rm -f "$PAUSED_FILE"
+        echo "queue: running"
+      fi
+      exit 0
+    fi
+    ;;
+  --move|--set-priority) [ $# -eq 3 ] || { usage; exit 2; } ;;
+esac
+case "${1:-}" in
+  --pause|--resume|--move|--set-priority)
+    have_scheduler || { echo "deli: $1 <job> needs python3 and $SCHEDULER" >&2; exit 127; }
+    action="${1#--}"
+    exec python3 "$SCHEDULER" ctl "${action#set-}" "${@:2}"
+    ;;
   --skip-light|--auto-measure)
     name="${1#--}"
     if [ $# -lt 2 ]; then toggle "$name"; exit 0; fi
@@ -198,17 +241,30 @@ elif [ "$(toggle auto-measure)" = on ] && have_inspect; then
 fi
 
 LABEL=""
-if [ "${1:-}" = "--label" ]; then LABEL="$2"; shift 2; fi
-if [ "${1:-}" != "--" ]; then
-  echo "usage: $0 [inspect] [--label <text>] -- <command> [args...]   |   $0 --status" >&2
-  exit 2
-fi
+while [ $# -gt 1 ]; do
+  case "$1" in
+    --label) LABEL="$2" ;;
+    # The scheduler, or an inner deli that fleetctl starts, reads it from the environment.
+    --priority) export DELI_PRIORITY="$2" ;;
+    *) break ;;
+  esac
+  shift 2
+done
+if [ "${1:-}" != "--" ]; then usage; exit 2; fi
+case "${DELI_PRIORITY:-normal}" in
+  low|normal|high) ;;
+  *) echo "deli: priority must be low, normal or high, not '$DELI_PRIORITY'" >&2; exit 2 ;;
+esac
 shift
 [ $# -gt 0 ] || { echo "deli: no command given" >&2; exit 2; }
 
-# Python scheduling adds FIFO admission, memory reservations and a bounded light lane.
-SCHEDULER="$(dirname "$INSPECT")/deli-scheduler"
-if have_inspect && [ -f "$SCHEDULER" ]; then
+if [ "${1##*/}" = fleetctl ]; then
+  echo "deli: fleetctl does its own queueing; running it directly. Next time leave out 'deli --'." >&2
+  exec "$@"
+fi
+
+# Python scheduling adds ordered admission, memory reservations and a bounded light lane.
+if have_scheduler; then
   exec python3 "$SCHEDULER" "$MODE" "$LABEL" "$(toggle skip-light)" -- "$@"
 fi
 
@@ -248,6 +304,11 @@ if ! flock -n 8; then
   flock 8
 fi
 
+while [ -e "$PAUSED_FILE" ]; do
+  echo "$DESC" >"$WAIT_FILE"
+  sleep "$POLL_SECONDS"
+done
+
 if [ -n "$LIGHT" ]; then
   echo "deli: light on this machine (${LIGHT#*	}); running without a slot" >&2
   rm -f "$WAIT_FILE"
@@ -263,6 +324,7 @@ announced=0
 while :; do
   SLOTS="$(slot_count)"
   for i in $(seq 1 "$SLOTS"); do
+    [ -e "$PAUSED_FILE" ] && break
     exec 9>"$QUEUE_DIR/slot-$i.lock"
     if flock -n 9; then
       rm -f "$WAIT_FILE"
@@ -284,7 +346,7 @@ while :; do
     exec 9>&-
   done
   if [ "$announced" = 0 ]; then
-    echo "deli: all $SLOTS slots busy; queued (see: $0 --status)" >&2
+    echo "deli: all $SLOTS slots busy or the queue is paused; queued (see: $0 --status)" >&2
     echo "$DESC" >"$WAIT_FILE"
     announced=1
   fi

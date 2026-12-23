@@ -26,6 +26,12 @@ deli inspect --show -- pnpm test   # its saved class here: light, medium, heavy 
 - Commands measured light on this machine skip the slot and run at once. Two toggles control
   this, `deli --skip-light` and `deli --auto-measure`. Like the slot count, they belong to
   the user: read them, never set them.
+- Jobs run first come, first served. Priority (`deli --priority high -- <command>`),
+  `deli --move`, `--set-priority`, `--pause` and `--resume` change that. The queue is shared, so
+  use them only when the user asks for that job to go first, move or wait. Never decide yourself
+  that your work is urgent, and never resume something you did not pause.
+- Never wrap `fleetctl` in `deli`: it does its own queueing. If the user asked for priority on
+  its local work, use `DELI_PRIORITY=high fleetctl ...`.
 - Locks die with the process, so a killed run never leaves a stale lock.
 - The exit code is the command's own.
 
@@ -35,7 +41,8 @@ deli inspect --show -- pnpm test   # its saved class here: light, medium, heavy 
    builds, headless browsers, local model or eval runs. Quick reads (`git`, `grep`, `cat`, one
    small script) do not need it.
 2. **Expect to wait.** Give the Bash call a long timeout (600000 ms) or `run_in_background: true`.
-   Do not kill a queued command because it is quiet: `deli --status` shows it waiting.
+   Do not kill a queued command because it is quiet: `deli --status` shows it waiting, its
+   place in line, and whether it or the queue is paused.
 3. **Put it in every sub-agent brief** that will run tests or builds, with the exact command.
 4. **A run that dies or times out with no failed assertion is load, not a defect.** Check
    `deli --status` and `uptime`, then re-run it through the queue before debugging.

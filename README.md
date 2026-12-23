@@ -25,7 +25,7 @@ on some minimal Linux images, all of it ships with Linux and macOS.
 | `deli-counter` (the dashboard) | python3 3.8 or later, with the standard `curses` module. On macOS it also calls `ps`, `lsof`, `sysctl` and `vm_stat`. | The dashboard won't run. `deli` still works. |
 | `deli inspect`, skip light and auto-measure | python3 3.8 or later; curses is only needed for the interactive dashboard. `deli-inspect` must sit next to `deli-counter`, because it borrows the dashboard's process readings. On macOS it also calls `ioreg` for the machine id. | deli queues every command and never measures anything. `deli inspect` exits with an error naming what's missing. |
 
-FIFO admission, memory reservations and the light-run allowance also require Python and
+Ordered admission, priorities, memory reservations and the light-run allowance also require Python and
 `deli-scheduler` next to `deli`.
 
 No Python packages to install: all Python tools use only the standard library. Some minimal
@@ -75,10 +75,49 @@ deli --slots 3    # change it for the whole machine
 deli              # running with no arguments opens the deli-counter dashboard
 ```
 
-A few details:
+### Changing the order
 
-- With Python available, commands get ordered tickets. Each checkout admits its oldest
-  waiting command first; commands holding their checkout lock enter a FIFO lane for heavy
+```bash
+deli --priority high -- npm test    # goes ahead of everything waiting at normal or low
+deli --move 12345 top               # or up, down, bottom; 12345 is a pid from deli --status
+deli --set-priority 12345 high      # low, normal or high, for a job already waiting
+deli --pause 12345                  # hold one waiting job; the others go past it
+deli --resume 12345                 # it gets its old place back
+deli --pause                        # hold the whole queue; deli --resume starts it again
+```
+
+These need Python, except pausing the whole queue. A job is named by its pid, or by its job ID
+or the start of one. The same actions are on the arrow keys in [deli-counter](#deli-counter).
+Waiting jobs notice a change on their next poll, within a few seconds.
+
+- **Within a priority, first come, first served.** Normal is the default. Agents share the
+  queue, so keep high for when you ask for it, or it stops meaning anything.
+- **Running commands are never touched.** A high priority job waits for a slot like any other;
+  it is just next. Pausing only stops new commands from starting, and a paused job holds no
+  slot, memory or checkout lock. An agent's own time limit on a command keeps counting while it
+  is paused.
+- **Nothing waits forever.** After a job has waited 30 minutes, no new high priority job can go
+  ahead of it. Moving a job down restarts that clock. `--move <job> top` overrides it.
+- **A move is a one-time change of place.** A high priority job that arrives later still goes
+  ahead of a normal job you moved to the top. To keep it there, make it high priority too.
+- **Two runs in one checkout still never overlap.** Priority decides which of a checkout's
+  waiting jobs goes next, even if a lower one had already claimed the checkout. If one is
+  running, a high priority job waits for it, and meanwhile doesn't hold up other checkouts.
+- **Light commands have their own line.** Order matters among light runs and among heavy
+  runs, not between the two.
+
+### With fleetctl
+
+`fleetctl` does its own scheduling and gives local work to deli itself, so don't wrap it.
+`deli -- fleetctl ...` prints a note and runs it directly, without a slot or lock. For local
+work that should go first, use `DELI_PRIORITY=high fleetctl ...`. More generally, a `deli`
+started from inside a running deli job uses that job's slot instead of queueing behind it. It
+still waits for the checkout lock if it runs in a different checkout.
+
+### Details
+
+- With Python available, commands get ordered tickets. Each checkout admits its first
+  waiting command first; commands holding their checkout lock enter an ordered lane for heavy
   slots or the light allowance. A blocked checkout does not hold up unrelated checkouts.
 - Admission reserves 120% of a command's worst measured peak memory. Unknown commands reserve
   25% of the machine's RAM. Combined reservations must fit within 90% of RAM, and available
@@ -171,6 +210,8 @@ Scheduling settings, inherited by each invocation:
 
 | Variable | Default | Effect |
 | --- | --- | --- |
+| `DELI_PRIORITY` | `normal` | Priority when `--priority` is not given. |
+| `DELI_AGING_SECONDS` | `1800` | How long a job can wait before new higher-priority jobs stop going ahead of it. Use the same setting across callers. |
 | `DELI_LIGHT_SLOTS` | `2` | Maximum concurrent light runs. Use the same setting across callers. |
 | `DELI_MEMORY_FRACTION` | `0.9` | Fraction of RAM available for reservations; the remainder is headroom. Use the same setting across callers. |
 | `DELI_MEMORY_CHECK` | `on` | Explicitly set `off` to use slot/allowance limits without memory admission. |
@@ -200,6 +241,7 @@ This machine runs many agents at once and kills overloaded work. Run anything CP
 memory-heavy (tests, typecheck, lint, builds, docker, headless browsers) as
 `deli -- <command>`. It waits for a free counter slot, so give it a long timeout or run it in the
 background. A run that dies with no failed test is load: re-run it through the deli before debugging.
+Leave the queue's order alone: no `--priority high`, `--move` or `--pause` unless the user asks for it.
 ```
 
 ## deli-counter
@@ -221,6 +263,12 @@ Keys:
 | `+` / `-` | more or fewer slots (for the whole machine) |
 | `l` | skip light on or off (for the whole machine) |
 | `m` | auto-measure on or off (for the whole machine) |
+| `p` | pause or resume the whole queue; running commands finish |
+| `↑` / `↓` | pick a waiting job (`Esc` to leave), then use the keys below |
+| `Shift+↑` / `Shift+↓`, or `K` / `J` | move it up or down |
+| `t` / `b` | move it to the top or bottom |
+| `→` / `←` | raise or lower its priority |
+| `Space` | pause or resume it |
 | `Tab` | move into the finished list; arrows to scroll, `Enter` for details, `Esc` to leave |
 | `[` / `]` | update the screen faster or slower |
 | `r` | update now |
@@ -237,10 +285,17 @@ that a run holds with `flock` while its command runs, plus an info file saying w
 The Python scheduler uses a random job ID for `job-<id>.json`, `wait-<id>.info`,
 `wait-<id>.reason`, and `light-<id>.info`. The metadata stores tickets and memory reservations,
 and a live job holds an exclusive lease on its metadata file. Creation and updates run under
-the admission lock. The shell fallback uses a leased `shell-wait-*` file and shares the same
+the admission lock. The ticket is the order: moving a job or giving it priority rewrites
+tickets, and waiting jobs reread theirs on every poll. A file named `paused` holds the whole
+queue. The shell fallback uses a leased `shell-wait-*` file and shares the same
 checkout and slot locks. Both types of wait records can be tracked across Linux PID namespaces.
 Process measurements depend on the reader's PID namespace. Memory admission counts the full
 reservation for jobs whose process trees it cannot identify safely.
+
+You can upgrade to the version with priorities, or roll back from it, while commands are
+running and waiting. Jobs already waiting under the older version keep their place: new high
+priority jobs go ahead of them, but they can't be moved or paused themselves and they ignore a
+paused queue. Before rolling back, resume anything that is paused.
 
 Drain running and queued commands before upgrading or rolling back between PID-based and
 job-ID-based queue versions. Once the queue is idle, clear abandoned job, wait, and light
@@ -252,5 +307,6 @@ reboot.
 
 Run `python3 -m unittest discover -s tests -v`. The suite uses isolated temporary queue and
 profile directories and covers concurrent scheduling, checkout exclusion, cancellation,
-crashed waiters, slot changes, bounded light runs, memory admission, profile retention and
+crashed waiters, slot changes, priorities, moving and pausing jobs, mixed old and new waiters,
+the dashboard keys, fleetctl pass-through, bounded light runs, memory admission, profile retention and
 measurement failures.

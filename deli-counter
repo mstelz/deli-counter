@@ -5,14 +5,16 @@ deli keeps its state as plain files in $DELI_QUEUE_DIR (default /tmp/deli-queue)
   slot-N.info    "pid P · label · HH:MM:SS · command" while slot N is running, empty when free
   wait-ID.info   the same line for a queued run, suffixed " (checkout)" when it waits on its
                  own checkout's lock rather than on a machine-wide slot
+  job-ID.json    a run's place in the queue, priority and pause state (see deli-scheduler)
   slots          the live slot count, if set; deli re-reads it on every poll
+  paused         exists while the whole queue is paused
 Two on/off toggles live in $DELI_STATE_DIR (default ~/.local/state/deli), next to the command
 profiles, so they survive a reboot:
   skip-light     commands measured light on this machine run without waiting for a slot
   auto-measure   every run through the queue is measured, so profiles build up by themselves
 A killed run can leave metadata behind. The dashboard checks queue leases for new
-entries and uses process liveness for older entries. It writes the slots file and
-the two toggles when you change them.
+entries and uses process liveness for older entries. It writes the slots and paused files and
+the two toggles when you change them, and asks deli-scheduler to change waiting jobs.
 
 Beyond what `deli --status` prints, it measures real run and wait times, the CPU and
 memory of each run's whole process tree, machine load and memory, and a history of runs that
@@ -20,7 +22,9 @@ finished while the dashboard was open. Linux and macOS; Python 3 standard librar
 
 Usage: deli-counter [--interval SECONDS] [--once]
 Keys:  ? help · q quit · r refresh now · + / - slot count · [ / ] refresh interval
-       l skip-light on/off · m auto-measure on/off
+       l skip-light on/off · m auto-measure on/off · p pause or resume the whole queue
+       ↑↓ pick a waiting job, then: Shift+↑↓ (or K J) move it, t / b top or bottom,
+       → / ← raise or lower its priority, Space pause or resume it, Esc back
        Tab browse finished runs (↑↓ PgUp PgDn Home End, Enter details, Esc back)
 """
 
@@ -31,6 +35,7 @@ try:
     import curses
 except ImportError:
     curses = None  # process readings and noninteractive output do not need curses
+import json
 import os
 import re
 import subprocess
@@ -42,6 +47,9 @@ from dataclasses import dataclass, field
 
 QUEUE_DIR = os.environ.get("DELI_QUEUE_DIR", "/tmp/deli-queue")
 SLOTS_FILE = os.path.join(QUEUE_DIR, "slots")
+PAUSED_FILE = os.path.join(QUEUE_DIR, "paused")
+SCHEDULER = os.path.join(os.path.dirname(os.path.realpath(__file__)), "deli-scheduler")
+PRIORITIES = ("low", "normal", "high")
 DEFAULT_SLOTS = int(os.environ.get("DELI_QUEUE_SLOTS", "2"))
 MAX_SLOTS = 64
 STATE_DIR = os.environ.get("DELI_STATE_DIR") or os.path.join(
@@ -272,6 +280,9 @@ class Entry:
     rss: int = 0
     nprocs: int = 0
     job_id: str = ""
+    ticket: float = float("inf")  # place in the queue; shell-only waiters have none and go last
+    priority: str = "normal"
+    paused: bool = False
 
 
 def pid_namespace():
@@ -304,6 +315,7 @@ def parse_info(text):
     cmd, checkout = parts[3], False
     if cmd.endswith(" (checkout)"):
         cmd, checkout = cmd[: -len(" (checkout)")], True
+    cmd = " ".join(cmd.split())  # one line, whatever the command holds
     try:
         pid, *identity = parts[0][4:].split()
         pid = int(pid)
@@ -333,6 +345,37 @@ def set_slot_limit(n):
     with open(tmp, "w") as f:
         f.write(f"{n}\n")
     os.replace(tmp, SLOTS_FILE)  # a poller never sees a half-written file
+
+
+def queue_paused():
+    return os.path.exists(PAUSED_FILE)
+
+
+def set_queue_paused(on):
+    os.makedirs(QUEUE_DIR, exist_ok=True)
+    if on:
+        open(PAUSED_FILE, "w").close()
+    elif queue_paused():
+        os.remove(PAUSED_FILE)
+
+
+def job_record(job_id):
+    try:
+        return json.loads(read_file(os.path.join(QUEUE_DIR, f"job-{job_id}.json")))
+    except ValueError:
+        return {}
+
+
+def change_job(e, action, value=""):
+    """Ask the scheduler to change a waiting job; returns its answer, success or not."""
+    try:
+        out = subprocess.run([sys.executable, SCHEDULER, "ctl", action, e.job_id or str(e.pid), value],
+                             env=dict(os.environ, DELI_QUEUE_DIR=QUEUE_DIR),
+                             capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as err:
+        return f"could not change it: {err}"
+    text = (out.stdout or out.stderr).strip()
+    return text.splitlines()[-1] if text else f"could not change it (exit {out.returncode})"
 
 
 def highest_slot():
@@ -377,6 +420,7 @@ class Snapshot:
     ok: bool = True
     toggles: dict = field(default_factory=dict)  # name -> on
     light: list = field(default_factory=list)
+    paused: bool = False  # the whole queue
 
 
 @dataclass
@@ -458,15 +502,19 @@ class Sampler:
             for path in glob.glob(os.path.join(QUEUE_DIR, pattern)):
                 shell_wait = pattern == "shell-wait-*"
                 e = entry(path, waiting=True, shell_wait=shell_wait)
-                if not e or any(s and (s.job_id or s.pid) == (e.job_id or e.pid) for s in slots.values()):
+                if not e or any(s and key_of(s) == key_of(e) for s in slots.values()):
                     continue
                 if not shell_wait:
                     e.reason = read_file(os.path.join(QUEUE_DIR, f"wait-{e.job_id or e.pid}.reason")).strip()
+                    job = job_record(e.job_id or e.pid)
+                    e.ticket = job.get("ticket", e.ticket)
+                    e.priority = job.get("priority", e.priority)
+                    e.paused = job.get("paused", False)
                 if e.checkout_wait:
                     e.blocked_by = next((s.slot for s in slots.values()
                                          if s and s.checkout and s.checkout == e.checkout), 0)
                 waiting.append(e)
-        waiting.sort(key=lambda e: e.submitted)
+        waiting.sort(key=lambda e: (e.ticket, e.submitted))
 
         live = {e.job_id or e.pid: e for e in list(slots.values()) + light if e}
         for pid, e in self.running.items():
@@ -477,7 +525,7 @@ class Sampler:
         forget_checkouts(procs)
         self.prev_cpu, self.prev_at = cpu_now, now
         return Snapshot(now, nslots, slots, waiting, machine(), ok,
-                        {name: toggle(name) for name in TOGGLES}, light)
+                        {name: toggle(name) for name in TOGGLES}, light, queue_paused())
 
 
 @dataclass
@@ -543,7 +591,7 @@ class DemoSampler:
         w1 = Entry(
             pid=42601, label="triple-decker", command="stack --club --toothpicks=frilly",
             submitted=self.start_time - 35, checkout_wait=False,
-            checkout="/kitchen/assembly"
+            checkout="/kitchen/assembly", priority="high"
         )
         w2 = Entry(
             pid=42680, label="hold-the-mayo", command="spread --spicy-brown-mustard-only",
@@ -619,9 +667,24 @@ def advice(snap, busy):
 HELP = [
     [(" 🥪 deli-counter help", "title"), ("   any key closes", "dim")],
     [],
+    [(" KEYS", "title")],
+    [("  + / -         ", ""), ("raise or lower the slot limit, machine-wide. Running jobs never stop;", "dim")],
+    [("                ", ""), ("waiters see a new limit within a few seconds.", "dim")],
+    [("  l / m         ", ""), ("turn skip light / auto-measure on or off, machine-wide. deli reads", "dim")],
+    [("                ", ""), ("them when a run starts; runs already going are not changed.", "dim")],
+    [("  [ / ]         ", ""), ("refresh the dashboard more or less often (display only).", "dim")],
+    [("  r             ", ""), ("refresh now.", "dim")],
+    [("  Tab           ", ""), ("browse finished runs: arrows, PgUp/PgDn, Home/End, Enter for details.", "dim")],
+    [("  p             ", ""), ("pause or resume the whole queue. Running jobs finish; none start.", "dim")],
+    [("  q             ", ""), ("quit.", "dim")],
+    [(" WAITING JOBS", "title"), ("   ↑ ↓ picks one, then:", "dim")],
+    [("  Shift+↑ ↓     ", ""), ("move it up or down (or K / J).  t / b: to the top or bottom.", "dim")],
+    [("  → / ←         ", ""), ("raise or lower its priority: low, normal, high.", "dim")],
+    [("  Space         ", ""), ("pause it (others go past), or resume it in its old place.", "dim")],
     [(" HEADER", "title")],
     [("  slots busy    ", ""), ("running jobs / the slot limit. Each slot runs one heavy command.", "dim")],
     [("  waiting       ", ""), ("runs queued for a slot, or for another run in their own checkout.", "dim")],
+    [("                ", ""), ("Listed in the order they will be tried, high priority first.", "dim")],
     [("  load          ", ""), ("processes running or waiting for CPU (or disk), averaged over 1, 5", "dim")],
     [("                ", ""), ("and 15 min. Under the core count the CPUs keep up; over it, every", "dim")],
     [("                ", ""), ("run slows. Yellow: over the cores, red: over 1.5x. 1m > 15m: rising.", "dim")],
@@ -637,20 +700,12 @@ HELP = [
     [("  ran / queued  ", ""), ("how long the command has run, and how long it waited first.", "dim")],
     [("  cpu           ", ""), ("% of one core, summed over the job's processes (800% = 8 cores).", "dim")],
     [("  rss / procs   ", ""), ("memory in use and process count, over the whole process tree.", "dim")],
-    [(" KEYS", "title")],
-    [("  + / -         ", ""), ("raise or lower the slot limit, machine-wide. Running jobs never stop;", "dim")],
-    [("                ", ""), ("waiters see a new limit within a few seconds.", "dim")],
-    [("  l / m         ", ""), ("turn skip light / auto-measure on or off, machine-wide. deli reads", "dim")],
-    [("                ", ""), ("them when a run starts; runs already going are not changed.", "dim")],
-    [("  [ / ]         ", ""), ("refresh the dashboard more or less often (display only).", "dim")],
-    [("  r             ", ""), ("refresh now.", "dim")],
-    [("  Tab           ", ""), ("browse finished runs: arrows, PgUp/PgDn, Home/End, Enter for details.", "dim")],
-    [("  q             ", ""), ("quit.", "dim")],
 ]
 
 
-def top_rows(snap):
+def top_rows(snap, picked=None):
     """Header, slots and waiting, as a list of rows; each row is a list of (text, style) spans.
+    `picked` is the key of the waiting job under the cursor; its first span has style 'pick'.
     Styles: 'title', 'dim', 'busy', 'free', 'warn', 'bad', 'wait', 'check', ''."""
     rows = []
     m = snap.machine
@@ -686,6 +741,8 @@ def top_rows(snap):
             ("  auto-measure ", "dim"), ("on" if on["auto-measure"] else "off", "free" if on["auto-measure"] else "dim"),
             ("   (l / m to change)", "dim"),
         ])
+    if snap.paused:
+        rows.append([(" QUEUE PAUSED: running jobs finish, nothing new starts (p to resume)", "bad")])
     if not snap.ok:
         rows.append([(f" queue dir {QUEUE_DIR} does not exist yet (nothing has queued)", "warn")])
     rows.append([])
@@ -728,16 +785,17 @@ def top_rows(snap):
             rows.append([("      " + e.command, "dim")])
         rows.append([])
     rows.append([(f" WAITING ({len(snap.waiting)})", "title"),
-                 ("   FIFO within each lane after the checkout lock", "dim")])
+                 ("   next first · ↑ ↓ to pick a job and change it", "dim")])
     if not snap.waiting:
         rows.append([("  nothing queued", "dim")])
     for n, e in enumerate(snap.waiting, 1):
         rows.append([
-            (f"  #{n:<2} ", ""),
+            (f"❯ #{n:<2} ", "pick") if key_of(e) == picked else (f"  #{n:<2} ", ""),
             (f"{e.label:<24.24} ", "wait"),
+            (f"{'' if e.priority == 'normal' else e.priority:<5}", "warn" if e.priority == "high" else "dim"),
             ("waiting ", "dim"), (f"{dur(snap.at - e.submitted):>7}", ""),
             ("  on ", "dim"),
-            (e.reason if e.reason else "a slot" if not e.checkout_wait
+            ("resume (paused)" if e.paused else "the paused queue" if snap.paused else e.reason if e.reason else "a slot" if not e.checkout_wait
              else f"its checkout (slot {e.blocked_by})" if e.blocked_by
              else "its checkout", "check" if e.checkout_wait else ""),
             (f"  pid {e.pid}", "dim"),
@@ -745,6 +803,39 @@ def top_rows(snap):
         rows.append([("      ", ""), (e.command, "dim")])
     rows.append([])
     return rows
+
+
+def key_of(e):
+    return e.job_id or e.pid
+
+
+@dataclass
+class WaitingView:
+    """The cursor in the waiting list. It follows a job, not a line, and lets go when that job
+    leaves the queue, so a key never acts on a job that slid under the cursor."""
+    picked: object = None  # key_of the job, or None when not picking
+    index: int = 0
+
+    def current(self, waiting):
+        for n, e in enumerate(waiting):
+            if key_of(e) == self.picked:
+                self.index = n
+                return e
+        self.picked = None
+        return None
+
+    def pick(self, waiting, index):
+        self.index = max(0, min(index, len(waiting) - 1))
+        e = waiting[self.index] if waiting else None
+        self.picked = key_of(e) if e else None
+        return e
+
+
+def fit_top(rows, height):
+    """The rows above the finished list, scrolled so the picked job shows. The title stays."""
+    line = next((y for y, row in enumerate(rows) if row and row[0][1] == "pick"), 0)
+    skip = max(0, line + 2 - height)
+    return (rows[:1] + rows[1 + skip:])[:height]
 
 
 def finished_row(ended, e):
@@ -823,6 +914,16 @@ class FinishedView:
         self.top = max(0, min(self.top, len(lines) - height))
 
 
+# What a key does to the picked waiting job. Terminals send Shift+arrows as the scroll keys.
+JOB_KEYS = {} if curses is None else {
+    curses.KEY_SR: ("move", "up"), ord("K"): ("move", "up"),
+    curses.KEY_SF: ("move", "down"), ord("J"): ("move", "down"),
+    ord("t"): ("move", "top"), ord("b"): ("move", "bottom"),
+    curses.KEY_RIGHT: ("priority", 1), curses.KEY_LEFT: ("priority", -1),
+    ord(" "): ("pause", ""),
+}
+
+
 def run_curses(stdscr, interval, demo=False):
     try:
         curses.curs_set(0)
@@ -838,7 +939,7 @@ def run_curses(stdscr, interval, demo=False):
     pairs = {"title": curses.COLOR_CYAN, "busy": curses.COLOR_GREEN, "free": curses.COLOR_BLUE,
              "warn": curses.COLOR_YELLOW, "bad": curses.COLOR_RED, "wait": curses.COLOR_MAGENTA,
              "check": curses.COLOR_YELLOW}
-    styles = {"": curses.A_NORMAL, "dim": curses.A_DIM}
+    styles = {"": curses.A_NORMAL, "dim": curses.A_DIM, "pick": curses.A_REVERSE | curses.A_BOLD}
     if has_colors:
         for n, (name, color) in enumerate(pairs.items(), 1):
             try:
@@ -874,6 +975,7 @@ def run_curses(stdscr, interval, demo=False):
     snap = sampler.sample()
     view = FinishedView()
     view.seen = sampler.finished
+    waiting = WaitingView()
     flash, flash_until = "", 0.0
     next_at = time.time() + interval
     page = 10
@@ -893,11 +995,12 @@ def run_curses(stdscr, interval, demo=False):
                 view.follow_new(sampler)
                 next_at = time.time() + interval
             continue
-        top = top_rows(snap)
+        job = waiting.current(snap.waiting)
+        top = top_rows(snap, waiting.picked)
         lines = view.lines(sampler.history)
         # The finished list takes whatever the rows above leave, but never under 3 lines.
         list_h = max(3, h - 2 - len(top))
-        top = top[: max(0, h - 2 - list_h)]
+        top = fit_top(top, max(0, h - 2 - list_h))
         page = max(1, list_h - 1)
         view.scroll_into_view(lines, list_h)
         for y, row in enumerate(top):
@@ -922,8 +1025,12 @@ def run_curses(stdscr, interval, demo=False):
             footer = f" {flash} "
         elif view.focus:
             footer = " ↑↓ move · PgUp/PgDn · Home/End · Enter details · Esc/Tab back · q quit "
+        elif job:
+            footer = (" ↑↓ pick · Shift+↑↓ move · t top · b bottom · →← priority · Space "
+                      f"{'resume' if job.paused else 'pause'} · p {'resume' if snap.paused else 'pause'} queue · Esc back ")
         else:
-            footer = (f" ? help · q quit · r refresh now · + - slots: {snap.nslots} · l m toggles"
+            footer = (f" ? help · q quit · ↑↓ waiting jobs · p {'resume' if snap.paused else 'pause'} queue"
+                      f" · + - slots: {snap.nslots} · l m toggles"
                       f" · [ ] refresh every {interval:g}s · Tab finished · {QUEUE_DIR} ")
         try:
             stdscr.addstr(h - 1, 0, footer[: w - 1], curses.A_REVERSE)
@@ -941,11 +1048,39 @@ def run_curses(stdscr, interval, demo=False):
             show_help = True
             continue
         if key == 27:  # Esc leaves the list first, then quits
-            if not view.focus:
+            if not view.focus and not job:
                 return
-            view.focus = False
+            view.focus, waiting.picked = False, None
         elif key == 9:  # Tab
             view.focus = not view.focus and bool(sampler.history)
+            waiting.picked = None
+        elif key in (ord("p"), ord("P")):
+            if demo:
+                flash = "not available in demo mode"
+            else:
+                try:
+                    set_queue_paused(not queue_paused())
+                    flash = ("queue paused (machine-wide; running jobs finish)" if queue_paused()
+                             else "queue resumed (waiting jobs notice within a few seconds)")
+                except OSError as err:
+                    flash = f"could not change {PAUSED_FILE}: {err.strerror}"
+            flash_until = time.time() + 2.5
+            refresh = True
+        elif not view.focus and key in (curses.KEY_UP, curses.KEY_DOWN):
+            if not job:
+                waiting.pick(snap.waiting, 0 if key == curses.KEY_DOWN else len(snap.waiting) - 1)
+            else:
+                waiting.pick(snap.waiting, waiting.index + (1 if key == curses.KEY_DOWN else -1))
+        elif job and key in JOB_KEYS:
+            action, value = JOB_KEYS[key]
+            if action == "priority":
+                level = PRIORITIES.index(job.priority) + value
+                value = PRIORITIES[max(0, min(level, len(PRIORITIES) - 1))]
+            elif action == "pause" and job.paused:
+                action = "resume"
+            flash = "not available in demo mode" if demo else change_job(job, action, value)
+            flash_until = time.time() + 2.5
+            refresh = True
         elif key in (ord("+"), ord("=")) or key in (ord("-"), ord("_")):
             old = sampler.nslots if demo else slot_limit()
             new = max(1, min(MAX_SLOTS, old + (1 if key in (ord("+"), ord("=")) else -1)))
