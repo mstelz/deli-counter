@@ -78,6 +78,9 @@ class Scheduler:
         self.period = float(os.environ.get('DELI_QUEUE_POLL_SECONDS', '5'))
         self.light_limit = int(os.environ.get('DELI_LIGHT_SLOTS', '2'))
         self.fraction = float(os.environ.get('DELI_MEMORY_FRACTION', '0.9'))
+        self.unknown_memory = int(os.environ.get('DELI_UNKNOWN_MEMORY_MIB', '512')) * 1024 * 1024
+        if self.unknown_memory <= 0:
+            raise ValueError('unknown command memory must be a positive number of MiB')
         if not math.isfinite(self.period) or self.period <= 0 or self.light_limit < 1 or not 0 < self.fraction <= 1:
             raise ValueError('poll seconds and light slots must be positive; memory fraction must be in (0, 1]')
         self.check_memory = os.environ.get('DELI_MEMORY_CHECK', 'on') != 'off'
@@ -96,10 +99,10 @@ class Scheduler:
         self.machine = self.dc.machine()
         cls, why = self.inspect.judge(runs, {'cpus': self.dc.NCPU, 'mem_total': self.machine['mem_total']})
         self.light = skip_light == 'on' and mode != 'inspect' and cls == 'light'
-        self.memory = math.ceil(max(r['peak_mem'] for r in runs) * 1.2) if runs else int(self.machine['mem_total'] * .25)
+        self.memory = math.ceil(max(r['peak_mem'] for r in runs) * 1.2) if runs else self.unknown_memory
         self.explanation = (f'{cls}: {why}; {len(runs)} successful measurements; '
                             f'reserving {self.dc.size(self.memory)} memory ' +
-                            ('(20% margin on measured peaks)' if runs else '(unknown command: 25% of RAM)'))
+                            ('(20% margin on measured peaks)' if runs else '(unknown command: initial estimate)'))
 
     def slots(self):
         try:
