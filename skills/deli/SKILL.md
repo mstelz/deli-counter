@@ -30,7 +30,7 @@ Call `deli` directly only when `fleetctl` is missing. The rules below apply eith
 ```bash
 deli -- pnpm --filter core test src/foo.test.ts
 deli --label my-task -- cargo build --release
-deli --status          # who holds each slot, who is waiting
+deli --status          # who holds each slot, who is waiting, what finished jobs left running
 deli --slots           # the current machine-wide slot count
 deli inspect -- pnpm test          # run it in the queue and measure it on this machine
 deli inspect --show -- pnpm test   # its saved class here: light, medium, heavy or unknown

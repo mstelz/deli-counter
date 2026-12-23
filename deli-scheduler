@@ -28,6 +28,7 @@ import signal
 import subprocess
 import sys
 import time
+import types
 import uuid
 
 
@@ -55,33 +56,42 @@ def busy(path):
             return True
 
 
-def memory_reason(required, active, machine, rss, fraction=0.9):
-    """Reserve future peaks without counting already resident bytes twice."""
+def memory_reason(required, active, machine, rss, fraction=0.9, swap=None, left=0):
+    """Reserve future peaks without counting already resident bytes twice. `left` is what the
+    programs of finished jobs still hold."""
+    swap = swap or {}
     total, available = machine['mem_total'], machine['mem_avail']
     if not total:
         return ''  # memory readings unavailable: retain slot protection
     budget = int(total * fraction)
-    used = [rss.get((job.get('pid_namespace'), job['pid']), 0) for job in active]
-    # A job that outgrew its estimate counts for what it really uses.
-    reserved = sum(max(job['memory'], now) for job, now in zip(active, used))
+    keys = [(job.get('pid_namespace'), job['pid']) for job in active]
+    used = [rss.get(key, 0) for key in keys]
+    # A job that outgrew its estimate counts for what it really uses, swapped out or not.
+    reserved = sum(max(job['memory'], now + swap.get(key, 0)) for job, key, now in zip(active, keys, used))
     if required + reserved > budget:
         return 'waiting for memory reservations'
+    # Alone, a job only has to fit in the memory that is available, so that a forgotten daemon
+    # cannot stop the queue.
+    if active and required + reserved + left > budget:
+        return f'waiting for memory: programs left running by finished jobs hold {left / (1 << 30):.1f}G'
     growth = sum(max(0, job['memory'] - now) for job, now in zip(active, used))
     if required + growth + (total - budget) > available:
         return 'waiting for available memory'
     return ''
 
 
-def cpu_reason(job, active, cores):
+def cpu_reason(job, active, cores, left=0):
     """Everyone's average use plus the largest single burst must fit in the machine's cores.
 
     Reserving every peak would leave most cores idle, because jobs peak for a moment and rarely
     together. Reserving averages alone would let two of the heaviest start side by side. With
-    nothing else running a job always fits, whatever its numbers say."""
+    nothing else running a job always fits, whatever its numbers say. `left` is what the
+    programs of finished jobs use."""
     jobs = [job, *active]
-    total = sum(j['cpu'] for j in jobs) + max(j['peak'] - j['cpu'] for j in jobs)
+    total = sum(j['cpu'] for j in jobs) + max(j['peak'] - j['cpu'] for j in jobs) + left
     if active and total > cores:
-        return f'waiting for CPU: {total:.0f} of {cores} cores would be needed with what is running'
+        return f'waiting for CPU: {total:.0f} of {cores} cores would be needed with what is running' + (
+            f', {left:.1f} of them by programs of finished jobs' if left >= .1 else '')
     return ''
 
 
@@ -208,6 +218,16 @@ def save_jobs(root, jobs):
             write_record(handle, job)
 
 
+def job_processes(dc, here, jobs, own=None):
+    """(processes, owner of each, pids that finished jobs left running), seen from namespace `here`."""
+    procs = dc.read_procs()
+    pids = {j['pid']: j['id'] for j in jobs if j.get('pid_namespace') == here}
+    own = own or {}
+    owner = dc.owners(procs, {**pids, **own})
+    live = {j['id'] for j in jobs} | set(own.values())
+    return procs, owner, [pid for pid, (job_id, _) in owner.items() if job_id not in live]
+
+
 class Room:
     """What the machine has left for one more job, as of one poll."""
 
@@ -215,6 +235,7 @@ class Room:
         self.s, self.now = scheduler, time.time()
         # Jobs from before CPU was recorded count as typical ones.
         self.active = [dict(scheduler.usual, **j) for j in jobs if j['active']]
+        self.jobs = jobs
 
     # Read only when a job is next in line: reading every process is slow on a busy machine, and
     # the whole queue waits for whoever holds admission.lock.
@@ -223,27 +244,47 @@ class Room:
         return self.s.dc.machine()
 
     @functools.cached_property
-    def rss(self):
-        dc, here = self.s.dc, self.s.pid_namespace
-        procs = dc.read_procs()
-        kids = dc.children_map(procs)
-        return {(here, j['pid']): sum(procs[p].rss for p in dc.tree(j['pid'], kids) if p in procs)
-                for j in self.active if here and j.get('pid_namespace') == here}
+    def usage(self):
+        """What the processes of each job use, and those that finished jobs left behind."""
+        here, last = self.s.pid_namespace, self.s.last_cpu
+        use = types.SimpleNamespace(rss={}, swap={}, freed=0, left_memory=0, left_cpu=0.0)
+        if not here:
+            return use
+        procs, owner, left = job_processes(self.s.dc, here, self.jobs, {self.s.pid: self.s.job_id})
+        active = {j['id']: (here, j['pid']) for j in self.active if j.get('pid_namespace') == here}
+        for pid, (job_id, detached) in owner.items():
+            if job_id in active:
+                key = active[job_id]
+                use.rss[key] = use.rss.get(key, 0) + procs[pid].rss
+                use.swap[key] = use.swap.get(key, 0) + self.s.dc.swap_of(pid)
+                # Detached programs may stay when their job ends.
+                use.freed += 0 if detached else procs[pid].rss
+        for pid in left:
+            p = procs[pid]
+            use.left_memory += p.rss + self.s.dc.swap_of(pid)
+            # Since the last poll if there was one, else over the program's whole life.
+            at, cpu = last.get((pid, p.start), (p.start, 0))
+            use.left_cpu += max(0, p.cpu - cpu) / max(1, self.now - at)
+        self.s.last_cpu = {(pid, procs[pid].start): (self.now, procs[pid].cpu) for pid in left}
+        return use
 
     def shortage(self, job, alone=False):
         """Why the job cannot start now, or with `alone`, once everything running has ended."""
         active = [] if alone else self.active
         # Light jobs are small and have their own allowance, so they neither reserve CPU nor wait for it.
         if self.s.check_cpu and job['lane'] == 'slot':
-            reason = cpu_reason(job, [j for j in active if j['lane'] == 'slot'], self.s.dc.NCPU)
+            slots = [j for j in active if j['lane'] == 'slot']
+            reason = (cpu_reason(job, slots, self.s.dc.NCPU) or
+                      slots and cpu_reason(job, slots, self.s.dc.NCPU, self.usage.left_cpu))
             if reason:
                 return reason
         if not self.s.check_memory:
             return ''
         machine = self.machine
         if alone:
-            machine = dict(machine, mem_avail=machine['mem_avail'] + sum(self.rss.values()))
-        reason = memory_reason(job['memory'], active, machine, self.rss, self.s.fraction)
+            machine = dict(machine, mem_avail=machine['mem_avail'] + self.usage.freed)
+        reason = memory_reason(job['memory'], active, machine, self.usage.rss, self.s.fraction,
+                               self.usage.swap, self.usage.left_memory)
         if not active and job['memory'] > machine['mem_total'] * self.s.fraction:
             return ''  # larger than the machine: it runs, but only on its own
         if not active and not alone and self.now - job.get('short', self.now) >= self.s.aging:
@@ -310,6 +351,7 @@ class Scheduler:
         self.desc = f'{identity} · {label or os.path.basename(checkout)} · {time.strftime("%H:%M:%S")} · {shlex.join(argv)}'
         self.checkout_lock = None
         self.last_reason = None
+        self.last_cpu = {}  # programs of finished jobs: (pid, start) -> (when, CPU seconds)
         self.priority = read_priority(os.environ.get('DELI_PRIORITY') or 'normal')
         self.aging = aging_seconds()
         cores = self.inspect.read_cores(os.environ.get('DELI_CPU'))
@@ -617,12 +659,39 @@ def print_waiting(root):
             print(f'      {reason}')
 
 
+def print_left(root):
+    """Programs that finished jobs left running. They hold up new jobs, so say which they are."""
+    dc = load_inspect().dc
+    here = dc.pid_namespace()
+    if not here:
+        return
+    with locked(root / 'admission.lock'):
+        jobs = read_jobs(root)
+    procs, owner, left = job_processes(dc, here, jobs)
+    size = {pid: procs[pid].rss + dc.swap_of(pid) for pid in left}
+    groups = {}
+    for pid in left:
+        groups.setdefault(owner[pid][0], []).append(pid)
+    if groups:
+        print('left running by finished jobs:')
+    for job_id, pids in sorted(groups.items(), key=lambda g: -sum(size[p] for p in g[1])):
+        names = []
+        for pid in sorted(pids, key=size.get, reverse=True)[:3]:
+            try:
+                names.append(f'{Path(f"/proc/{pid}/comm").read_text().strip()} (pid {pid})')
+            except OSError:
+                pass
+        more = f' and {len(pids) - 3} more' if len(pids) > 3 else ''
+        print(f'  {dc.size(sum(size[p] for p in pids))} with swap · job {job_id[:8]} · {", ".join(names)}{more}')
+
+
 def control(args):
     """deli-scheduler ctl waiting | move|priority|pause|resume JOB [VALUE]"""
     root = Path(os.environ.get('DELI_QUEUE_DIR', '/tmp/deli-queue'))
     action, name, value = (args + [''] * 3)[:3]
     if action == 'waiting':
         print_waiting(root)
+        print_left(root)
         return 0
     if action == 'move' and value not in PLACES:
         raise ValueError(f'move a job to one of: {", ".join(PLACES)}')

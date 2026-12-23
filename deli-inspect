@@ -214,6 +214,17 @@ def measure(argv):
             pass
     signal.signal(signal.SIGTERM, terminate)
 
+    job_id = os.environ.get("DELI_JOB", "")
+    job_pid = dc.job_record(job_id).get("pid") if job_id.isalnum() else None
+
+    def detached(procs):
+        """Daemons and emulators this command started, which are no longer below it."""
+        if job_pid not in procs:
+            return set()
+        # Start times are only good to a second.
+        return {p for p, (owner, away) in dc.owners(procs, {job_pid: job_id}).items()
+                if away and owner == job_id and procs[p].start >= start - 1}
+
     seen_cpu = {}  # pid -> latest CPU seconds, to add up processes that have already ended
     peak_mem = peak_cores = 0.0
     prev_total, prev_at = 0.0, start
@@ -226,7 +237,7 @@ def measure(argv):
             wait = interval
         try:
             procs = dc.read_procs()
-            pids = [p for p in dc.tree(child.pid, dc.children_map(procs)) if p in procs]
+            pids = {p for p in dc.tree(child.pid, dc.children_map(procs)) if p in procs} | detached(procs)
             peak_mem = max(peak_mem, sum(procs[p].rss for p in pids))
             for p in pids:
                 seen_cpu[p] = procs[p].cpu

@@ -163,6 +163,62 @@ def tree(pid, kids):
     return out
 
 
+_tags = {}  # (pid, start) -> job id or None
+
+
+def tag_of(p):
+    """The job a process was started in, which every command in a job inherits as DELI_JOB. None
+    without one, for another queue's job, or when it cannot be read (always on macOS)."""
+    key = (p.pid, p.start)
+    if key not in _tags:
+        env = {}
+        try:
+            if LINUX:
+                with open(f"/proc/{p.pid}/environ", "rb") as f:
+                    env = dict(v.split(b"=", 1) for v in f.read().split(b"\0") if b"=" in v)
+        except OSError:
+            pass
+        queue = os.fsdecode(env.get(b"DELI_QUEUE_DIR", b"")) or "/tmp/deli-queue"
+        ours = os.path.realpath(queue) == os.path.realpath(QUEUE_DIR)
+        _tags[key] = os.fsdecode(env.get(b"DELI_JOB", b"")) or None if ours else None
+    return _tags[key]
+
+
+def owners(procs, jobs):
+    """{pid: (job id, detached)} for every process that belongs to a job. `jobs` maps the pid of
+    each live deli to its job id. A process belongs to the nearest deli above it. Daemons and
+    emulators detach from their parents, and those belong to the job they were started in, even
+    after it has ended."""
+    for key in [k for k in _tags if k[0] not in procs]:
+        del _tags[key]
+    known = {}
+    for pid in procs:
+        path = []
+        while pid in procs and pid not in known:
+            if pid in jobs:
+                known[pid] = (jobs[pid], False)
+                break
+            path.append(pid)
+            pid = procs[pid].ppid
+        owner = known.get(pid)
+        for p in reversed(path):
+            # Below a live deli the parents settle it, so nothing needs to be read.
+            if owner is None or owner[1]:
+                tag = tag_of(procs[p])
+                owner = (tag, True) if tag else owner
+            known[p] = owner
+    return {pid: owner for pid, owner in known.items() if owner}
+
+
+def swap_of(pid):
+    """Bytes of a process that are swapped out; 0 where that is not known."""
+    try:
+        with open(f"/proc/{pid}/status") as f:
+            return next((int(line.split()[1]) * 1024 for line in f if line.startswith("VmSwap:")), 0)
+    except OSError:
+        return 0
+
+
 def is_deli(pid, procs):
     if not LINUX:
         return "deli" in procs[pid].args
@@ -438,9 +494,12 @@ class Sampler:
         kids = children_map(procs)
         dt = now - self.prev_at if self.prev_at else 0.0
         cpu_now = {}
+        tagged = {}
+        for pid, (job_id, _) in owners(procs, {}).items():
+            tagged.setdefault(job_id, set()).add(pid)
 
         def measure(e):
-            pids = [p for p in tree(e.pid, kids) if p in procs]
+            pids = {p for p in tree(e.pid, kids) if p in procs} | tagged.get(e.job_id, set())
             e.nprocs = len(pids) - 1  # not counting deli itself
             e.rss = sum(procs[p].rss for p in pids)
             total = 0

@@ -63,11 +63,11 @@ class RoomTests(unittest.TestCase):
     """The passing rules on made-up jobs, without waiting for real clocks."""
 
     def room(self, active, available=16 * GIB, limit=300):
-        dc = types.SimpleNamespace(NCPU=20, read_procs=dict, children_map=lambda procs: {}, tree=lambda pid, kids: [],
+        dc = types.SimpleNamespace(NCPU=20, read_procs=dict, owners=lambda procs, jobs: {},
                                    machine=lambda: dict(mem_total=16 * GIB, mem_avail=available))
         s = types.SimpleNamespace(dc=dc, usual=job(1, 2, wall=60), check_memory=True, check_cpu=True, fraction=.9,
-                                  aging=1800, pass_limit=limit, pid_namespace='here')
-        return scheduler.Room(s, [dict(j, active=True) for j in active])
+                                  aging=1800, pass_limit=limit, pid_namespace='here', last_cpu={}, pid=1, job_id='me')
+        return scheduler.Room(s, [dict(j, active=True, id=f'job{n}') for n, j in enumerate(active)])
 
     def one(self, cpu, gib=1, lane='slot', wall=60, waited=None, room=None, **more):
         extra = {} if waited is None else dict(short=time.time() - waited)
@@ -110,6 +110,49 @@ class RoomTests(unittest.TestCase):
             self.assertEqual(self.room([]).shortage(huge), '')
             self.assertTrue(self.room([self.one(1)]).shortage(huge))
             self.assertTrue(self.room([huge]).shortage(self.one(1)))
+
+
+    def test_programs_of_finished_jobs_hold_back_a_second_job_but_never_the_first(self):
+        def leave(room, memory=0, cpu=0.0):
+            room.usage = types.SimpleNamespace(rss={}, swap={}, freed=0, left_memory=memory * GIB, left_cpu=cpu)
+            return room
+        job = self.one(2, 4)
+        self.assertEqual(leave(self.room([self.one(2, 4)]), 4).shortage(job), '')
+        self.assertIn('finished jobs hold 9.0G', leave(self.room([self.one(2, 4)]), 9).shortage(job))
+        self.assertIn('finished jobs', leave(self.room([self.one(2)]), cpu=17).shortage(job))
+        # An idle daemon must not stop the queue, or make a large job wait for it.
+        self.assertEqual(leave(self.room([]), 14, 20).shortage(self.one(12, 12)), '')
+
+    def test_swapped_out_memory_counts_as_used(self):
+        active = [dict(pid=1, memory=100)]
+        machine = dict(mem_total=1000, mem_avail=1000)
+        key = (None, 1)
+        self.assertEqual(scheduler.memory_reason(300, active, machine, {key: 100}), '')
+        self.assertIn('reservations', scheduler.memory_reason(300, active, machine, {key: 100}, swap={key: 600}))
+
+
+class OwnerTests(unittest.TestCase):
+    """Which job a process belongs to, on a made-up process table."""
+
+    def owners(self, parents, tags, jobs):
+        dc = inspect.dc
+        procs = {pid: dc.Proc(pid, ppid, 0, 0, 0) for pid, ppid in parents.items()}
+        read = []
+
+        def tag(p):
+            read.append(p.pid)
+            return tags.get(p.pid)
+        with patch.object(dc, 'tag_of', tag):
+            return dc.owners(procs, jobs), read
+
+    def test_parents_first_then_the_job_it_was_started_in(self):
+        # 10 is a deli, 11-12 below it. 20 detached from it, 21 below that without a tag (a sandbox).
+        # 30 is a deli started by a program that an ended job left behind.
+        found, read = self.owners({10: 1, 11: 10, 12: 11, 20: 1, 21: 20, 30: 20, 31: 30, 40: 1, 50: 999},
+                                  {11: 'a', 12: 'x', 20: 'old', 30: 'old', 31: 'b', 40: None}, {10: 'a', 30: 'b'})
+        self.assertEqual(found, {10: ('a', False), 11: ('a', False), 12: ('a', False), 20: ('old', True),
+                                 21: ('old', True), 30: ('b', False), 31: ('b', False)})
+        self.assertFalse({10, 11, 12, 30, 31} & set(read), 'only detached processes need reading')
 
 
 class EstimateTests(unittest.TestCase):
@@ -168,6 +211,80 @@ class ResourceTests(priorities.PriorityTests):
             st.profiles[inspect.key_of(cwd, self.code(name))] = dict(
                 cwd=cwd, argv=self.code(name),
                 runs=[dict(at=int(time.time()), wall=wall, cpu=cpu * wall, peak_cores=peak, peak_mem=gib * GIB, exit=0)])
+
+    # A program that detaches the way daemons and emulators do, and holds 150 MB. `keep` keeps the job going.
+    DETACH = """
+import os, subprocess, sys, time
+from pathlib import Path
+code = "import time; x = bytearray(150 << 20); open('ready', 'w').close(); time.sleep(60)"
+if os.fork() == 0:
+    os.setsid()
+    child = subprocess.Popen([sys.executable, '-c', code], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    Path('left').write_text(str(child.pid))
+    os._exit(0)
+os.wait()
+while not Path('ready').exists() or sys.argv[1] == 'keep' and not Path('release').exists(): time.sleep(.05)
+time.sleep(1.2)
+"""
+
+    def detach(self, name, keep=''):
+        (self.root / name).mkdir()
+        child = self.spawn([sys.executable, ROOT / 'deli-scheduler', 'measure', '', 'off', '--', sys.executable, '-c',
+                            self.DETACH, keep], name, dict(self.env, DELI_MEMORY_CHECK='off'))
+        self.wait_for(lambda: (self.root / name / 'ready').exists() or child.poll() is not None)
+        pid = int((self.root / name / 'left').read_text())
+        self.addCleanup(self.stop, pid)
+        return child, pid
+
+    def stop(self, pid):
+        try:
+            os.kill(pid, 9)
+        except ProcessLookupError:
+            pass
+
+    def usage(self):
+        """What a job polling this queue would find, on the real process table."""
+        with patch.dict(os.environ, self.env), patch.object(inspect.dc, 'QUEUE_DIR', self.env['DELI_QUEUE_DIR']):
+            inspect.dc._tags.clear()
+            self.addCleanup(inspect.dc._tags.clear)
+            root = Path(self.env['DELI_QUEUE_DIR'])
+            with scheduler.locked(root / 'admission.lock'):
+                jobs = scheduler.read_jobs(root)
+            s = types.SimpleNamespace(dc=inspect.dc, usual=job(1, 2, wall=60), pid_namespace=inspect.dc.pid_namespace(),
+                                      last_cpu={}, pid=os.getpid(), job_id='me')
+            return scheduler.Room(s, jobs).usage
+
+    def waiting(self, **env):
+        return subprocess.run([sys.executable, ROOT / 'deli-scheduler', 'ctl', 'waiting'], env=dict(self.env, **env),
+                              capture_output=True, text=True, check=True).stdout
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'reads /proc')
+    def test_a_detached_program_counts_for_its_job_and_then_as_left_behind(self):
+        child, pid = self.detach('daemon', 'keep')
+        during = self.usage()
+        self.assertGreater(sum(during.rss.values()) + sum(during.swap.values()), 150 << 20)
+        self.assertLess(during.freed, 150 << 20)
+        self.assertEqual(during.left_memory, 0)
+        self.end('daemon', child)
+        after = self.usage()
+        self.assertEqual(after.rss, {})
+        self.assertGreater(after.left_memory, 150 << 20)
+        os.kill(pid, 0)  # Still there: deli counts it and leaves it alone.
+        self.assertIn(f'(pid {pid})', self.waiting())
+        (self.root / 'other').mkdir()
+        # Another queue has nothing to do with it.
+        self.assertNotIn('left running', self.waiting(DELI_QUEUE_DIR=str(self.root / 'other')))
+        os.kill(pid, 9)
+        self.wait_for(lambda: not Path(f'/proc/{pid}').exists())
+        self.assertEqual(self.waiting(), '')
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'reads /proc')
+    def test_measuring_includes_detached_programs(self):
+        child, _ = self.detach('measured')
+        self.finish(child)
+        with patch.object(inspect, 'STATE_DIR', str(self.state)), inspect.Store() as st:
+            runs = [r for p in st.profiles.values() if p['cwd'].endswith('measured') for r in p['runs']]
+        self.assertGreater(runs[0]['peak_mem'], 150 << 20)
 
     def running(self, child):
         return any(j['pid'] == child.pid for j in self.active())

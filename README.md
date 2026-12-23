@@ -159,7 +159,13 @@ still waits for the checkout lock if it runs in a different checkout.
 - Combined memory reservations must fit within 90% of RAM, and available memory must cover the
   next command, unfinished growth of active commands, and the remaining 10% headroom. Already
   resident memory is not counted twice, and a command using more than it reserved counts for
-  what it uses. Reservations reduce the risk of overload; they do not limit a running command.
+  what it uses, swapped-out memory included. Reservations reduce the risk of overload; they do
+  not limit a running command.
+- On Linux, daemons and emulators that detach from a command still count for it, in measurements
+  too. If they outlive the command, `deli --status` lists them under "left running by finished
+  jobs", and their CPU and memory hold back further commands while another one is running. With
+  nothing else running a command starts anyway, so a forgotten daemon cannot stop the queue.
+  deli never stops these programs. It recognizes them by the `DELI_JOB` variable they inherit.
 - Light commands share an allowance of two concurrent runs, separate from the heavy slots.
   They also obey memory admission and checkout locks. The terminal, status command and
   dashboard explain whether a command is waiting for its checkout, its turn, memory, CPU, a slot,
