@@ -1,6 +1,6 @@
 ---
 name: deli
-description: Run CPU- or memory-heavy commands (test suites, typecheck, lint, builds, bundling, docker builds, model evals, headless browsers) through the `deli` work queue so parallel agents on the machine do not overload it and get killed half-way. Use before any such command, when briefing sub-agents that will run one, or when a run died or timed out with no failed assertion.
+description: Run CPU- or memory-heavy commands (test suites, typecheck, lint, builds, bundling, docker builds, model evals, headless browsers) through the machine's work queue (`fleetctl` when it is installed, otherwise `deli`) so parallel agents on the machine do not overload it and get killed half-way. Use before any such command, when briefing sub-agents that will run one, or when a run died or timed out with no failed assertion.
 ---
 
 # deli — the machine-wide shared work queue
@@ -8,6 +8,22 @@ description: Run CPU- or memory-heavy commands (test suites, typecheck, lint, bu
 This machine runs many AI agents (Claude, Codex, Gemini) across several projects at once. When heavy
 commands overlap, the machine is throttled, tests time out, and a task killer ends runs half-way. The
 work is lost and the agent sits waiting on a result that never comes.
+
+## If `fleetctl` is installed, use it instead of calling `deli`
+
+A job sent straight to `deli` can only run on this machine, even when another one is idle.
+
+- **Checks** (tests, lint, typecheck): `fleetctl auto -- <command>`. It runs here or on an approved
+  worker, whichever is free first.
+- **Local-only work** (builds you need to keep, Docker, browsers, emulators, evals):
+  `fleetctl --local -- <command>`. It goes through `deli` for you.
+- For Vitest files, use `pnpm exec vitest run <files>` or `npm exec -- vitest run <files>`. `npx`
+  always stays on this machine.
+
+Call `deli` directly only when `fleetctl` is missing. The rules below apply either way: read
+`deli --` as the matching `fleetctl` command.
+
+## Using `deli`
 
 `deli` (on PATH, `~/.local/bin/deli`) makes heavy commands wait their turn:
 
@@ -41,7 +57,7 @@ deli inspect --show -- pnpm test   # its saved class here: light, medium, heavy 
    builds, headless browsers, local model or eval runs. Quick reads (`git`, `grep`, `cat`, one
    small script) do not need it.
 2. **Expect to wait.** Give the Bash call a long timeout (600000 ms) or `run_in_background: true`.
-   Do not kill a queued command because it is quiet: `deli --status` shows it waiting, its
+   Do not kill a queued command because it is quiet: `deli --status` (or `fleetctl queue`) shows it waiting, its
    place in line, and whether it or the queue is paused.
 3. **Put it in every sub-agent brief** that will run tests or builds, with the exact command.
 4. **A run that dies or times out with no failed assertion is load, not a defect.** Check
