@@ -120,7 +120,7 @@ still waits for the checkout lock if it runs in a different checkout.
   waiting command first; commands holding their checkout lock enter an ordered lane for heavy
   slots or the light allowance. A blocked checkout does not hold up unrelated checkouts.
 - Admission reserves 120% of a command's worst measured peak memory. Unknown commands reserve
-  25% of the machine's RAM. Combined reservations must fit within 90% of RAM, and available
+  512 MiB by default, configurable with `DELI_UNKNOWN_MEMORY_MIB`. Combined reservations must fit within 90% of RAM, and available
   memory must cover the next command, unfinished growth of active commands, and the remaining
   10% headroom. Already resident memory is not counted twice. These estimates reduce the risk
   of overload; they do not enforce a memory limit on a running command.
@@ -214,6 +214,7 @@ Scheduling settings, inherited by each invocation:
 | `DELI_AGING_SECONDS` | `1800` | How long a job can wait before new higher-priority jobs stop going ahead of it. Use the same setting across callers. |
 | `DELI_LIGHT_SLOTS` | `2` | Maximum concurrent light runs. Use the same setting across callers. |
 | `DELI_MEMORY_FRACTION` | `0.9` | Fraction of RAM available for reservations; the remainder is headroom. Use the same setting across callers. |
+| `DELI_UNKNOWN_MEMORY_MIB` | `512` | Initial reservation in MiB for commands without measurements; a positive integer. Measured commands use 120% of their worst recorded peak instead. |
 | `DELI_MEMORY_CHECK` | `on` | Explicitly set `off` to use slot/allowance limits without memory admission. |
 
 A profile whose estimated requirement exceeds the entire memory budget is rejected with exit

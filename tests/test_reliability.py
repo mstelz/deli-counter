@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -103,6 +103,25 @@ class MemoryTests(unittest.TestCase):
         machine = dict(mem_total=1000, mem_avail=350)
         self.assertEqual(scheduler.memory_reason(100, active, machine, {('local', 2): 200}),
                          'waiting for available memory')
+
+    def test_initial_reservation_and_measured_override(self):
+        mib = 1024 * 1024
+        with tempfile.TemporaryDirectory() as tmp:
+            inspector = Mock()
+            inspector.dc.machine.return_value = dict(mem_total=16 * 1024 * mib)
+            inspector.judge.return_value = ('medium', 'test')
+            inspector.lookup.return_value = ('key', [])
+            with patch.dict(os.environ, DELI_QUEUE_DIR=tmp), patch.object(scheduler, 'load_inspect', return_value=inspector):
+                os.environ.pop('DELI_UNKNOWN_MEMORY_MIB', None)
+                self.assertEqual(scheduler.Scheduler('run', '', 'off', ['test']).memory, 512 * mib)
+                os.environ['DELI_UNKNOWN_MEMORY_MIB'] = '128'
+                self.assertEqual(scheduler.Scheduler('run', '', 'off', ['test']).memory, 128 * mib)
+                inspector.lookup.return_value = ('key', [record(memory=1000)])
+                self.assertEqual(scheduler.Scheduler('run', '', 'off', ['test']).memory, 1200)
+                for value in ('0', '-1', 'invalid', '1.5'):
+                    os.environ['DELI_UNKNOWN_MEMORY_MIB'] = value
+                    with self.assertRaises(ValueError):
+                        scheduler.Scheduler('run', '', 'off', ['test'])
 
     def test_reservations_prevent_combined_overcommit(self):
         reason = scheduler.memory_reason(500, [dict(pid=1, memory=500)], dict(mem_total=1000, mem_avail=1000), {})
@@ -350,7 +369,7 @@ except FileExistsError:
         self.assertEqual(self.jobs(), [])
 
     def test_impossible_memory_estimate_is_rejected(self):
-        env = dict(self.env, DELI_MEMORY_CHECK='on', DELI_MEMORY_FRACTION='.1')
+        env = dict(self.env, DELI_MEMORY_CHECK='on', DELI_MEMORY_FRACTION='.1', DELI_UNKNOWN_MEMORY_MIB=str(1024 * 1024))
         child = self.start('a', "from pathlib import Path; Path('ran').touch()", env)
         _, err = self.finish(child, 75)
         self.assertIn('exceeds the admission budget', err)
@@ -388,13 +407,13 @@ loader.exec_module(m)
 original = m.load_inspect
 def fake_machine():
     inspector = original()
-    inspector.dc.machine = lambda: dict(mem_total=1000, mem_avail=1000)
+    inspector.dc.machine = lambda: dict(mem_total=1000 * 1024 * 1024, mem_avail=1000 * 1024 * 1024)
     inspector.dc.read_procs = lambda: {{}}
     return inspector
 m.load_inspect = fake_machine
 sys.exit(m.Scheduler('run', '', 'off', sys.argv[1:]).run())
 """)
-        env = dict(self.env, DELI_MEMORY_CHECK='on', DELI_QUEUE_SLOTS='4')
+        env = dict(self.env, DELI_MEMORY_CHECK='on', DELI_QUEUE_SLOTS='4', DELI_UNKNOWN_MEMORY_MIB='250')
         children = []
         for n in range(4):
             cwd = self.root / str(n)
