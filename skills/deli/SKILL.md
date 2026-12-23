@@ -59,12 +59,16 @@ deli inspect --show -- pnpm test   # its saved class here: light, medium, heavy 
 2. **Expect to wait.** Give the Bash call a long timeout (600000 ms) or `run_in_background: true`.
    Do not kill a queued command because it is quiet: `deli --status` (or `fleetctl queue`) shows it waiting, its
    place in line, and whether it or the queue is paused.
-3. **Put it in every sub-agent brief** that will run tests or builds, with the exact command.
-4. **A run that dies or times out with no failed assertion is load, not a defect.** Check
+3. **Say what a new heavy command needs, if you have an idea:** `deli --cpu 8 --mem 4G -- <command>`,
+   or `DELI_CPU=8 DELI_MEM=4G fleetctl auto -- <command>`. It helps the queue keep two big jobs
+   apart. It is a guess, never a limit, and measurements replace it after the first run. Leave it
+   out when you don't know. Never raise or lower it to get ahead.
+4. **Put it in every sub-agent brief** that will run tests or builds, with the exact command.
+5. **A run that dies or times out with no failed assertion is load, not a defect.** Check
    `deli --status` and `uptime`, then re-run it through the queue before debugging.
-5. **Measure commands you will run again and again.** Run the first one as
+6. **Measure commands you will run again and again.** Run the first one as
    `deli inspect -- <command>`. If it is light on this machine, later `deli -- <command>` runs
    from the same folder with the same arguments start at once instead of waiting for a slot.
    Keep using `deli --` for them: deli decides, and it re-queues a command that grows.
-6. Keep project test caps as well (for example `--maxWorkers=1`). The queue limits how many runs
+7. Keep project test caps as well (for example `--maxWorkers=1`). The queue limits how many runs
    overlap; the caps limit how heavy each run is.

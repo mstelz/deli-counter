@@ -1,0 +1,554 @@
+#!/usr/bin/env python3
+"""Admission control for deli. Shell-only installations retain deli's original queue.
+
+The queue order is the `ticket` number in each waiting job's record, lowest first. Everything
+that reorders the queue (priority, moving a job) works by rewriting tickets under
+admission.lock, and waiters reread their own record on every poll. Waiters from before
+priorities existed compare the same numbers but never reread their own, so their tickets are
+left alone and everybody still agrees on one order. That is what keeps mixed versions from
+waiting on each other in a circle.
+"""
+import contextlib
+import fcntl
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import math
+import os
+from pathlib import Path
+import shlex
+import signal
+import subprocess
+import sys
+import time
+import uuid
+
+
+def load_inspect():
+    loader = importlib.machinery.SourceFileLoader('deli_inspect', str(Path(__file__).with_name('deli-inspect')))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+@contextlib.contextmanager
+def locked(path):
+    with open(path, 'a+') as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield handle
+
+
+def busy(path):
+    with open(path, 'a+') as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+        except BlockingIOError:
+            return True
+
+
+def memory_reason(required, active, machine, rss, fraction=0.9):
+    """Reserve future peaks without counting already resident bytes twice."""
+    total, available = machine['mem_total'], machine['mem_avail']
+    if not total:
+        return ''  # memory readings unavailable: retain slot protection
+    budget = int(total * fraction)
+    reserved = sum(job['memory'] for job in active)
+    if required + reserved > budget:
+        return 'waiting for memory reservations'
+    growth = sum(max(0, job['memory'] - rss.get((job.get('pid_namespace'), job['pid']), 0))
+                 for job in active)
+    if required + growth + (total - budget) > available:
+        return 'waiting for available memory'
+    return ''
+
+
+PRIORITIES = {'low': -1, 'normal': 0, 'high': 1}
+PLACES = ('top', 'up', 'down', 'bottom')
+AGING_SECONDS = 1800
+
+
+def read_priority(text):
+    if text not in PRIORITIES:
+        raise ValueError(f'priority must be one of {", ".join(PRIORITIES)}, not {text!r}')
+    return text
+
+
+def aging_seconds():
+    value = float(os.environ.get('DELI_AGING_SECONDS', AGING_SECONDS))
+    if not value >= 0:
+        raise ValueError('aging seconds must not be negative')
+    return value
+
+
+def read_record(handle):
+    return json.loads(os.pread(handle.fileno(), 1 << 20, 0))
+
+
+def write_record(handle, job):
+    """Replace a record in one write. The file holds its owner's lease, so it cannot be renamed
+    into place; padding with spaces means a longer old record never leaves a tail behind."""
+    fd = handle.fileno()
+    os.pwrite(fd, json.dumps(job).encode().ljust(os.fstat(fd).st_size), 0)
+
+
+def read_jobs(root, skip=None):
+    """Every live job's record. The caller holds admission.lock. Clears up after dead jobs."""
+    # Shell wait records carry their own flock and are published under admission.lock.
+    for path in root.glob('shell-wait-*'):
+        try:
+            with open(path, 'r+') as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                path.unlink(missing_ok=True)
+        except (FileNotFoundError, BlockingIOError):
+            pass
+    jobs = []
+    # Readers and writers hold admission.lock, including during lease initialization.
+    for path in root.glob('job-*.json'):
+        if path == skip:
+            continue
+        # A lease on the metadata file avoids mistaking a reused PID for a live job.
+        try:
+            handle = open(path, 'r+')
+        except FileNotFoundError:
+            continue
+        job_id = path.stem[4:]
+        with handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                job = read_record(handle)
+                job['id'] = job_id
+                # Older clients do not record when they queued; this is never too early.
+                job.setdefault('since', os.fstat(handle.fileno()).st_mtime)
+                jobs.append(job)
+                continue
+        path.unlink(missing_ok=True)
+        for suffix in (f'wait-{job_id}.info', f'wait-{job_id}.reason', f'light-{job_id}.info'):
+            (root / suffix).unlink(missing_ok=True)
+    return jobs
+
+
+def in_order(jobs):
+    """The waiting jobs, first in line first."""
+    return sorted((j for j in jobs if not j['active']), key=lambda j: j['ticket'])
+
+
+def is_legacy(job):
+    """Queued by a client from before priorities, which never rereads its own record."""
+    return 'seq' not in job
+
+
+def goes_after(job, other, now, aging):
+    """Whether `job`, being placed, belongs behind the waiting job `other`.
+
+    Higher priority goes first and equals go in order of arrival. A job that has waited `aging`
+    seconds can no longer be passed, which bounds how long high priority can starve it."""
+    mine, theirs = PRIORITIES[job['priority']], PRIORITIES.get(other.get('priority'), 0)
+    if mine != theirs:
+        return theirs > mine or now - other['since'] >= aging
+    return other.get('seq', other['ticket']) < job['seq']
+
+
+def place(job, waiting, now, aging):
+    """The one ordering rule: the queue with `job` put where its priority entitles it to be."""
+    index = max((n for n, other in enumerate(waiting, 1) if goes_after(job, other, now, aging)), default=0)
+    return waiting[:index] + [job] + waiting[index:]
+
+
+def number(order):
+    """Give the jobs increasing tickets, in this order, and return the ones that changed.
+    Legacy tickets are fixed, so the others are spread out around and between them."""
+    if all(a['ticket'] < b['ticket'] for a, b in zip(order, order[1:])):
+        return []
+    changed, start, low = [], 0, None
+    fixed = [n for n, job in enumerate(order) if is_legacy(job)]
+    for end in fixed + [len(order)]:
+        count = end - start
+        high = order[end]['ticket'] if end < len(order) else None
+        for n, job in enumerate(order[start:end], 1):
+            if low is not None and high is not None:
+                ticket = low + (high - low) * n / (count + 1)
+            elif high is not None:
+                ticket = high - (count + 1 - n)
+            else:
+                ticket = (low or 0) + n
+            if ticket != job['ticket']:
+                job['ticket'] = ticket
+                changed.append(job)
+        start, low = end + 1, high
+    return changed
+
+
+def save_jobs(root, jobs):
+    for job in jobs:
+        with open(root / f'job-{job["id"]}.json', 'r+') as handle:
+            write_record(handle, job)
+
+
+class Scheduler:
+    def __init__(self, mode, label, skip_light, argv):
+        self.inspect = load_inspect()
+        self.dc = self.inspect.dc
+        self.root = Path(os.environ.get('DELI_QUEUE_DIR', '/tmp/deli-queue'))
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.mode, self.argv = mode, argv
+        self.pid = os.getpid()
+        self.pid_namespace = self.dc.pid_namespace()
+        self.job_id = uuid.uuid4().hex
+        self.lease = None
+        self.child = None
+        self.cancelled = 0
+        self.held = []
+        self.info = None
+        self.jobfile = self.root / f'job-{self.job_id}.json'
+        self.waitfile = self.root / f'wait-{self.job_id}.info'
+        self.reasonfile = self.root / f'wait-{self.job_id}.reason'
+        self.period = float(os.environ.get('DELI_QUEUE_POLL_SECONDS', '5'))
+        self.light_limit = int(os.environ.get('DELI_LIGHT_SLOTS', '2'))
+        self.fraction = float(os.environ.get('DELI_MEMORY_FRACTION', '0.9'))
+        self.unknown_memory = int(os.environ.get('DELI_UNKNOWN_MEMORY_MIB', '512')) * 1024 * 1024
+        if self.unknown_memory <= 0:
+            raise ValueError('unknown command memory must be a positive number of MiB')
+        if not math.isfinite(self.period) or self.period <= 0 or self.light_limit < 1 or not 0 < self.fraction <= 1:
+            raise ValueError('poll seconds and light slots must be positive; memory fraction must be in (0, 1]')
+        self.check_memory = os.environ.get('DELI_MEMORY_CHECK', 'on') != 'off'
+        try:
+            checkout = subprocess.check_output(['git', 'rev-parse', '--show-toplevel'], stderr=subprocess.DEVNULL, text=True).strip()
+        except (OSError, subprocess.CalledProcessError):
+            checkout = os.getcwd()
+        self.checkout = self.root / ('worktree-' + hashlib.sha1(checkout.encode()).hexdigest()[:12] + '.lock')
+        identity = f"pid {self.pid} {self.job_id} {self.pid_namespace or '-'}"
+        self.desc = f'{identity} · {label or os.path.basename(checkout)} · {time.strftime("%H:%M:%S")} · {shlex.join(argv)}'
+        self.checkout_lock = None
+        self.last_reason = None
+        self.priority = read_priority(os.environ.get('DELI_PRIORITY') or 'normal')
+        self.aging = aging_seconds()
+        runs = []
+        try:
+            _, runs = self.inspect.lookup(argv)
+        except Exception as e:
+            print(f'deli: profile unavailable; using conservative admission: {e}', file=sys.stderr)
+        self.machine = self.dc.machine()
+        cls, why = self.inspect.judge(runs, {'cpus': self.dc.NCPU, 'mem_total': self.machine['mem_total']})
+        self.light = skip_light == 'on' and mode != 'inspect' and cls == 'light'
+        self.memory = math.ceil(max(r['peak_mem'] for r in runs) * 1.2) if runs else self.unknown_memory
+        self.explanation = (f'{cls}: {why}; {len(runs)} successful measurements; '
+                            f'reserving {self.dc.size(self.memory)} memory ' +
+                            ('(20% margin on measured peaks)' if runs else '(unknown command: initial estimate)'))
+
+    def slots(self):
+        try:
+            value = int((self.root / 'slots').read_text().strip())
+        except (OSError, ValueError):
+            value = int(os.environ.get('DELI_QUEUE_SLOTS', '2'))
+        if value < 1:
+            raise ValueError('slot count must be positive')
+        return value
+
+    def acquire(self, path):
+        """An open handle holding this lock, or None if somebody else has it."""
+        handle = open(path, 'a+')
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            handle.close()
+            return None
+        return handle
+
+    def jobs(self):
+        return read_jobs(self.root, self.jobfile)
+
+    def save_job(self, job):
+        write_record(self.lease, job)
+
+    def describe(self, text):
+        if text != getattr(self, 'last_description', None):
+            self.waitfile.write_text(text + '\n')
+            self.last_description = text
+
+    def reason(self, text):
+        self.reasonfile.write_text(text + '\n')
+        if text != self.last_reason:
+            print('deli: ' + text, file=sys.stderr)
+            self.last_reason = text
+
+    def cancel(self, signum, _frame):
+        self.cancelled = signum
+        if self.child and self.child.poll() is None:
+            # Include descendants so shells/test workers do not survive cancellation.
+            try:
+                procs = self.dc.read_procs()
+                pids = self.dc.tree(self.child.pid, self.dc.children_map(procs))
+            except Exception:
+                pids = [self.child.pid]
+            for pid in reversed(pids):
+                try:
+                    os.kill(pid, signum)
+                except ProcessLookupError:
+                    pass
+
+    def run(self):
+        signal.signal(signal.SIGTERM, self.cancel)
+        signal.signal(signal.SIGINT, self.cancel)
+        try:
+            return self.admit_and_run()
+        finally:
+            try:
+                if self.lease is not None:
+                    with locked(self.root / 'admission.lock'):
+                        for path in (self.jobfile, self.waitfile, self.reasonfile, self.info):
+                            if path is not None:
+                                path.unlink(missing_ok=True)
+            except OSError as e:
+                print(f'deli: could not clean queue metadata: {e}', file=sys.stderr)
+            finally:
+                for handle in (*self.held, self.checkout_lock):
+                    if handle is not None:
+                        handle.close()
+                if self.lease is not None:
+                    self.lease.close()
+
+    def enter(self):
+        """Join the queue in the place this job's priority gives it."""
+        with locked(self.root / 'admission.lock'):
+            jobs = self.jobs()
+            last = max((max(j['ticket'], j.get('seq', 0)) for j in jobs), default=0)
+            seq = math.floor(last) + 1
+            job = dict(id=self.job_id, pid=self.pid, pid_namespace=self.pid_namespace, ticket=seq, seq=seq,
+                       since=time.time(), priority=self.priority, paused=False,
+                       lane='light' if self.light else 'slot', active=False,
+                       ready=False, checkout=str(self.checkout), memory=self.memory)
+            # Exclusive creation cannot truncate an existing lease or wait on one.
+            self.lease = open(self.jobfile, 'x+')
+            fcntl.flock(self.lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.save_job(job)
+            save_jobs(self.root, number(place(job, in_order(jobs), job['since'], self.aging)))
+        self.describe(self.desc + ' (checkout)')
+
+    def try_admit(self):
+        """One poll, under admission.lock. Returns why the job must keep waiting, or '' once it
+        holds everything it needs to run."""
+        # Priority, place and pause can be changed from outside, so the record is the truth.
+        job = read_record(self.lease)
+        before = dict(job)
+        jobs = self.jobs()
+        reason = self.checkout_reason(job, jobs) or self.turn_reason(job, jobs)
+        if not reason:
+            job['active'] = True
+        if job != before:
+            self.save_job(job)
+        waits_on_checkout = not job['ready'] and not job['paused']
+        self.describe(self.desc + (' (checkout)' if waits_on_checkout else ''))
+        if not reason:
+            self.info.write_text(self.desc + '\n')
+        return reason
+
+    def checkout_reason(self, job, jobs):
+        """Take, keep or give up the checkout lock. Waiting jobs of one checkout take it in queue
+        order, so a job moved ahead of this one gets it even if this one already had it."""
+        ahead = any(not j['active'] and not j.get('paused') and j.get('checkout') == str(self.checkout)
+                    and j['ticket'] < job['ticket'] for j in jobs)
+        if job['paused'] or ahead:
+            if self.checkout_lock:
+                self.checkout_lock.close()
+            self.checkout_lock = None
+        elif not self.checkout_lock:
+            self.checkout_lock = self.acquire(self.checkout)
+        job['ready'] = self.checkout_lock is not None
+        # Legacy waiters do not know about pausing. Without a checkout this job cannot hold up theirs.
+        job['checkout'] = '' if job['paused'] else str(self.checkout)
+        if job['paused']:
+            return f'paused; to resume: deli --resume {self.pid}'
+        return '' if job['ready'] else 'waiting for its checkout'
+
+    def turn_reason(self, job, jobs):
+        """Wait for the queue, the jobs ahead in this lane, memory and a slot, in that order."""
+        if (self.root / 'paused').exists():
+            return 'the whole queue is paused; to resume: deli --resume'
+        lane = job['lane']
+        # Jobs that are paused or blocked on their checkout do not hold up the ones behind them.
+        ahead = [j for j in in_order(jobs) if j.get('ready', True) and not j.get('paused')
+                 and j['lane'] == lane and j['ticket'] < job['ticket']]
+        if ahead:
+            return f'position {len(ahead) + 1} in {lane} queue'
+        if self.check_memory:
+            active = [j for j in jobs if j['active']]
+            procs = self.dc.read_procs()
+            kids = self.dc.children_map(procs)
+            rss = {
+                (self.pid_namespace, j['pid']): sum(
+                    procs[p].rss for p in self.dc.tree(j['pid'], kids) if p in procs
+                )
+                for j in active if self.pid_namespace and j.get('pid_namespace') == self.pid_namespace
+            }
+            reason = memory_reason(self.memory, active, self.dc.machine(), rss, self.fraction)
+            if reason:
+                return reason
+        # Slot locks also honor commands started by older shell-only clients.
+        limit = self.light_limit if self.light else self.slots()
+        occupied = sum(busy(path) for path in self.root.glob(f'{lane}-*.lock'))
+        for n in range(1, limit + 1) if occupied < limit else ():
+            handle = self.acquire(self.root / f'{lane}-{n}.lock')
+            if handle:
+                self.held.append(handle)
+                self.info = self.root / (f'light-{self.job_id}.info' if self.light else f'slot-{n}.info')
+                return ''
+        return 'waiting for light allowance' if self.light else 'waiting for a slot'
+
+    def inside_job(self):
+        """The running job this deli was started from, if any. Its slot already covers this
+        command, and queueing behind it would wait forever."""
+        outer = os.environ.get('DELI_JOB', '')
+        if not outer.isalnum():
+            return None
+        with locked(self.root / 'admission.lock'):
+            return next((j for j in self.jobs() if j['id'] == outer and j['active']), None)
+
+    def run_inside(self, outer):
+        print('deli: already inside a queued job; running under its slot', file=sys.stderr)
+        while outer['checkout'] != str(self.checkout) and not self.cancelled:
+            self.checkout_lock = self.acquire(self.checkout)
+            if self.checkout_lock:
+                break
+            if self.last_reason is None:
+                self.last_reason = 'waiting for its checkout'
+                print('deli: ' + self.last_reason, file=sys.stderr)
+            time.sleep(self.period)
+        return 128 + self.cancelled if self.cancelled else self.launch(outer['id'])
+
+    def admit_and_run(self):
+        outer = self.inside_job()
+        if outer:
+            return self.run_inside(outer)
+        print('deli: ' + self.explanation, file=sys.stderr)
+        if self.check_memory and self.machine['mem_total'] and self.memory > self.machine['mem_total'] * self.fraction:
+            print('deli: estimated memory exceeds the admission budget; inspect/forget the profile or explicitly set DELI_MEMORY_CHECK=off', file=sys.stderr)
+            return 75
+        self.enter()
+        while not self.cancelled:
+            with locked(self.root / 'admission.lock'):
+                reason = self.try_admit()
+                if not reason:
+                    self.waitfile.unlink(missing_ok=True)
+                    self.reasonfile.unlink(missing_ok=True)
+                    break
+                self.reason(reason)
+            time.sleep(self.period)
+        if self.cancelled:
+            return 128 + self.cancelled
+        print('deli: admitted to ' + ('light allowance; skipping heavy slots' if self.light else 'a slot'), file=sys.stderr)
+        return self.launch(self.job_id)
+
+    def launch(self, job_id):
+        command = self.argv
+        if self.mode in ('inspect', 'measure') or self.light:
+            command = [sys.executable, str(Path(__file__).with_name('deli-inspect')), 'run']
+            if self.mode != 'inspect':
+                command.append('--quiet')
+            command += ['--'] + self.argv
+        try:
+            # The priority was for this job, not for whatever its command starts.
+            env = {k: v for k, v in os.environ.items() if k != 'DELI_PRIORITY'}
+            self.child = subprocess.Popen(command, env=dict(env, DELI_JOB=job_id))
+        except OSError as e:
+            print(f'deli: {e}', file=sys.stderr)
+            return 127
+        if self.cancelled:
+            self.cancel(self.cancelled, None)
+        rc = self.child.wait()
+        return 128 + self.cancelled if self.cancelled else (128 - rc if rc < 0 else rc)
+
+
+def find_job(jobs, name):
+    """A job by pid, or by job ID or the start of one."""
+    found = [j for j in jobs if str(j['pid']) == name] or [j for j in jobs if name and j['id'].startswith(name)]
+    if not found:
+        raise ValueError(f'no job {name!r} in the queue (see: deli --status)')
+    if len(found) > 1:
+        raise ValueError(f'{name!r} matches several jobs; use the job ID: ' + ', '.join(j['id'] for j in found))
+    return found[0]
+
+
+def change_job(root, name, action, value):
+    """Move, reprioritize, pause or resume one waiting job. Returns what to tell the user."""
+    aging = aging_seconds()
+    with locked(root / 'admission.lock'):
+        jobs = read_jobs(root)
+        job = find_job(jobs, name)
+        who = f'pid {job["pid"]}'
+        if job['active']:
+            raise ValueError(f'{who} is already running; only waiting jobs can be changed')
+        if is_legacy(job):
+            raise ValueError(f'{who} was queued by an older deli that cannot be changed while it waits; '
+                             'move other jobs around it, or cancel it and queue it again')
+        before = in_order(jobs)
+        index = before.index(job)
+        others = before[:index] + before[index + 1:]
+        order, done = before, value
+        if action == 'move':
+            index = {'top': 0, 'up': max(0, index - 1), 'down': index + 1, 'bottom': len(others)}[value]
+            order = others[:index] + [job] + others[index:]
+            if value in ('down', 'bottom'):
+                job['since'] = time.time()  # moved back on purpose: high priority may pass it again
+            done = 'moved ' + value
+        elif action == 'priority':
+            job['priority'] = value
+            order = place(job, others, time.time(), aging)
+            done = f'priority {value}'
+        else:
+            job['paused'] = action == 'pause'
+            done = action + 'd'
+        changed = number(order)
+        save_jobs(root, changed + ([] if job in changed else [job]))
+        return f'{who}: {done}; number {order.index(job) + 1} of {len(order)} waiting'
+
+
+def print_waiting(root):
+    with locked(root / 'admission.lock'):
+        waiting = in_order(read_jobs(root))
+    for n, job in enumerate(waiting, 1):
+        try:
+            info = ' '.join((root / f'wait-{job["id"]}.info').read_text().split())
+        except OSError:
+            continue  # it has just started or left
+        try:
+            reason = (root / f'wait-{job["id"]}.reason').read_text().strip()
+        except OSError:
+            reason = ''
+        if job.get('paused') and not reason.startswith('paused'):
+            reason = 'paused'  # its own next poll says how to resume
+        print(f'  #{n} [{job.get("priority", "normal")}] {info}')
+        if reason:
+            print(f'      {reason}')
+
+
+def control(args):
+    """deli-scheduler ctl waiting | move|priority|pause|resume JOB [VALUE]"""
+    root = Path(os.environ.get('DELI_QUEUE_DIR', '/tmp/deli-queue'))
+    action, name, value = (args + [''] * 3)[:3]
+    if action == 'waiting':
+        print_waiting(root)
+        return 0
+    if action == 'move' and value not in PLACES:
+        raise ValueError(f'move a job to one of: {", ".join(PLACES)}')
+    if action == 'priority':
+        read_priority(value)
+    print('deli: ' + change_job(root, name, action, value))
+    return 0
+
+
+def main():
+    try:
+        if sys.argv[1] == 'ctl':
+            return control(sys.argv[2:])
+        return Scheduler(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[5:]).run()
+    except (OSError, ValueError) as e:
+        print(f'deli: scheduler error: {e}', file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

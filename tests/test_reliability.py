@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -107,16 +107,16 @@ class MemoryTests(unittest.TestCase):
     def test_initial_reservation_and_measured_override(self):
         mib = 1024 * 1024
         with tempfile.TemporaryDirectory() as tmp:
-            inspector = Mock()
-            inspector.dc.machine.return_value = dict(mem_total=16 * 1024 * mib)
-            inspector.judge.return_value = ('medium', 'test')
-            inspector.lookup.return_value = ('key', [])
-            with patch.dict(os.environ, DELI_QUEUE_DIR=tmp), patch.object(scheduler, 'load_inspect', return_value=inspector):
+            own = scheduler.load_inspect()
+            own.STATE_DIR = tmp
+            with patch.dict(os.environ, DELI_QUEUE_DIR=tmp), patch.object(scheduler, 'load_inspect', return_value=own):
                 os.environ.pop('DELI_UNKNOWN_MEMORY_MIB', None)
                 self.assertEqual(scheduler.Scheduler('run', '', 'off', ['test']).memory, 512 * mib)
                 os.environ['DELI_UNKNOWN_MEMORY_MIB'] = '128'
                 self.assertEqual(scheduler.Scheduler('run', '', 'off', ['test']).memory, 128 * mib)
-                inspector.lookup.return_value = ('key', [record(memory=1000)])
+                with own.Store(write=True) as st:
+                    st.profiles[own.key_of(os.getcwd(), ['test'])] = dict(
+                        cwd=os.getcwd(), argv=['test'], runs=[record(memory=1000)])
                 self.assertEqual(scheduler.Scheduler('run', '', 'off', ['test']).memory, 1200)
                 for value in ('0', '-1', 'invalid', '1.5'):
                     os.environ['DELI_UNKNOWN_MEMORY_MIB'] = value
@@ -366,14 +366,6 @@ except FileExistsError:
         self.finish(a, 143)
         b = self.start('b', 'raise SystemExit(7)')
         self.finish(b, 7)
-        self.assertEqual(self.jobs(), [])
-
-    def test_impossible_memory_estimate_is_rejected(self):
-        env = dict(self.env, DELI_MEMORY_CHECK='on', DELI_MEMORY_FRACTION='.1', DELI_UNKNOWN_MEMORY_MIB=str(1024 * 1024))
-        child = self.start('a', "from pathlib import Path; Path('ran').touch()", env)
-        _, err = self.finish(child, 75)
-        self.assertIn('exceeds the admission budget', err)
-        self.assertFalse((self.root / 'a' / 'ran').exists())
         self.assertEqual(self.jobs(), [])
 
     def test_measurement_save_failure_through_cli(self):

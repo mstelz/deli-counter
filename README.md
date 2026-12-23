@@ -25,7 +25,7 @@ on some minimal Linux images, all of it ships with Linux and macOS.
 | `deli-counter` (the dashboard) | python3 3.8 or later, with the standard `curses` module. On macOS it also calls `ps`, `lsof`, `sysctl` and `vm_stat`. | The dashboard won't run. `deli` still works. |
 | `deli inspect`, skip light and auto-measure | python3 3.8 or later; curses is only needed for the interactive dashboard. `deli-inspect` must sit next to `deli-counter`, because it borrows the dashboard's process readings. On macOS it also calls `ioreg` for the machine id. | deli queues every command and never measures anything. `deli inspect` exits with an error naming what's missing. |
 
-Ordered admission, priorities, memory reservations and the light-run allowance also require Python and
+Ordered admission, priorities, CPU and memory reservations and the light-run allowance also require Python and
 `deli-scheduler` next to `deli`.
 
 No Python packages to install: all Python tools use only the standard library. Some minimal
@@ -106,11 +106,48 @@ Waiting jobs notice a change on their next poll, within a few seconds.
 - **Light commands have their own line.** Order matters among light runs and among heavy
   runs, not between the two.
 
+### Room for each job
+
+A free slot is not enough to start. The command's CPU and memory must also fit beside what is
+already running, so two of your heaviest jobs don't start together. The numbers come from what
+this machine measured, in this order:
+
+1. The worst of this command's last 5 good runs in this folder.
+2. The same command in the same folder of another git worktree of the repository. A new
+   worktree doesn't start from nothing.
+3. Your estimate: `deli --cpu 4 --mem 2G -- npm test`. A bare memory number is MiB.
+4. What is typical: the middle CPU use of everything measured here, and 512 MiB.
+
+**An estimate only helps deli decide when to start.** It never limits, slows or stops the
+command, and a measurement replaces it. A command that starts on an estimate is measured, so its
+next run doesn't need one.
+
+- **CPU:** the average cores of everything in the slots, plus the biggest single burst among
+  them, must fit in the machine's cores. Jobs peak briefly and rarely at once, so reserving every
+  peak would waste most of the machine. On 20 cores, two jobs that average 5 cores and peak at 16
+  run one after the other, and either runs beside one that averages 2 and peaks at 8.
+- **Memory:** 120% of the measured peak, or the estimate as given.
+- **More than the whole machine** means the job runs, but on its own.
+
+**Small jobs go past a large one that doesn't fit yet,** for a limited time. The limit is how
+long 95% of this machine's recorded runs take, and at most 30 minutes (30 minutes until there are
+20 recorded runs). After that nothing behind the large job starts, running work drains, and the
+large job is next. A job known to run longer than the limit never goes past.
+
+- Higher priority still goes first. Passing only happens where the next job in line can't start.
+- A paused job holds nobody up. Pausing a job or moving it down restarts its limit.
+- When other programs hold the memory, stopping the queue wouldn't free it. Smaller jobs then
+  keep going for up to 30 minutes, after which the large job runs on its own with the memory
+  there is.
+- Light runs don't wait for CPU. They hold back only for a large job that is past its limit and
+  short of memory.
+
 ### With fleetctl
 
 `fleetctl` does its own scheduling and gives local work to deli itself, so don't wrap it.
 `deli -- fleetctl ...` prints a note and runs it directly, without a slot or lock. For local
-work that should go first, use `DELI_PRIORITY=high fleetctl ...`. More generally, a `deli`
+work that should go first, use `DELI_PRIORITY=high fleetctl ...`. Estimates work the same way:
+`DELI_CPU=4 DELI_MEM=2G fleetctl ...`. More generally, a `deli`
 started from inside a running deli job uses that job's slot instead of queueing behind it. It
 still waits for the checkout lock if it runs in a different checkout.
 
@@ -119,14 +156,13 @@ still waits for the checkout lock if it runs in a different checkout.
 - With Python available, commands get ordered tickets. Each checkout admits its first
   waiting command first; commands holding their checkout lock enter an ordered lane for heavy
   slots or the light allowance. A blocked checkout does not hold up unrelated checkouts.
-- Admission reserves 120% of a command's worst measured peak memory. Unknown commands reserve
-  512 MiB by default, configurable with `DELI_UNKNOWN_MEMORY_MIB`. Combined reservations must fit within 90% of RAM, and available
-  memory must cover the next command, unfinished growth of active commands, and the remaining
-  10% headroom. Already resident memory is not counted twice. These estimates reduce the risk
-  of overload; they do not enforce a memory limit on a running command.
+- Combined memory reservations must fit within 90% of RAM, and available memory must cover the
+  next command, unfinished growth of active commands, and the remaining 10% headroom. Already
+  resident memory is not counted twice, and a command using more than it reserved counts for
+  what it uses. Reservations reduce the risk of overload; they do not limit a running command.
 - Light commands share an allowance of two concurrent runs, separate from the heavy slots.
   They also obey memory admission and checkout locks. The terminal, status command and
-  dashboard explain whether a command is waiting for its checkout, its turn, memory, a slot,
+  dashboard explain whether a command is waiting for its checkout, its turn, memory, CPU, a slot,
   or the light allowance.
 - Two runs in the same git checkout never overlap, even if slots are free. Agents in one
   checkout often share a test database or build folder.
@@ -190,7 +226,8 @@ How profiles are kept:
   on a 16 GB laptop but under the light limit on a 128 GB workstation, and a hardware upgrade
   reclassifies everything with no re-measuring.
 - **Keyed by folder and exact arguments.** The key is the full path of the folder the command
-  runs in, plus its exact arguments. So `vitest run` in a project with 8000 tests and in one with
+  runs in, plus its exact arguments. Only a command's own profile can make it light; reservations
+  also use other worktrees of the same repository. So `vitest run` in a project with 8000 tests and in one with
   30 tests are two profiles with their own classes, and so are `vitest run` at a repo root and in
   `packages/core`, or `vitest run` and `vitest run foo.test.ts`. Environment variables are not
   part of the key.
@@ -215,14 +252,13 @@ Scheduling settings, inherited by each invocation:
 | `DELI_LIGHT_SLOTS` | `2` | Maximum concurrent light runs. Use the same setting across callers. |
 | `DELI_MEMORY_FRACTION` | `0.9` | Fraction of RAM available for reservations; the remainder is headroom. Use the same setting across callers. |
 | `DELI_UNKNOWN_MEMORY_MIB` | `512` | Initial reservation in MiB for commands without measurements; a positive integer. Measured commands use 120% of their worst recorded peak instead. |
+| `DELI_CPU`, `DELI_MEM` | none | Estimates when `--cpu` and `--mem` are not given. |
 | `DELI_MEMORY_CHECK` | `on` | Explicitly set `off` to use slot/allowance limits without memory admission. |
+| `DELI_CPU_CHECK` | `on` | Set `off` to start commands without looking at CPU. |
 
-A profile whose estimated requirement exceeds the entire memory budget is rejected with exit
-code 75 and an explanation, rather than waiting forever. Inspect or forget an obsolete
-profile, or explicitly override memory admission for that invocation. Other memory waits are
-rechecked at the normal polling interval. With no memory readings, slot limits still apply.
+CPU and memory waits are rechecked at the normal polling interval. With no memory readings, slot limits still apply.
 Without Python, the original shell queue remains available, with polling rather than FIFO
-admission and without memory reservations or light bypasses.
+admission and without CPU or memory reservations or light bypasses.
 
 Environment variables, if you need them: `DELI_QUEUE_DIR` (where the queue keeps its files,
 default `/tmp/deli-queue`), `DELI_QUEUE_SLOTS` (starting slot count if you never set one),
@@ -241,7 +277,8 @@ For other agents, or to be safe, add something like this to your `CLAUDE.md`, `A
 This machine runs many agents at once and kills overloaded work. Run anything CPU- or
 memory-heavy (tests, typecheck, lint, builds, docker, headless browsers) as
 `deli -- <command>`. It waits for a free counter slot, so give it a long timeout or run it in the
-background. A run that dies with no failed test is load: re-run it through the deli before debugging.
+background. For a heavy command that is new here, add your best guess, such as `--cpu 8 --mem 4G`:
+it helps the queue plan and never limits the command. A run that dies with no failed test is load: re-run it through the deli before debugging.
 Leave the queue's order alone: no `--priority high`, `--move` or `--pause` unless the user asks for it.
 ```
 
@@ -284,7 +321,7 @@ shorter than a second or so.
 Everything is plain files in `/tmp/deli-queue`. Each slot is a lock file (`slot-1.lock`, ...)
 that a run holds with `flock` while its command runs, plus an info file saying who has it.
 The Python scheduler uses a random job ID for `job-<id>.json`, `wait-<id>.info`,
-`wait-<id>.reason`, and `light-<id>.info`. The metadata stores tickets and memory reservations,
+`wait-<id>.reason`, and `light-<id>.info`. The metadata stores tickets, CPU and memory reservations,
 and a live job holds an exclusive lease on its metadata file. Creation and updates run under
 the admission lock. The ticket is the order: moving a job or giving it priority rewrites
 tickets, and waiting jobs reread theirs on every poll. A file named `paused` holds the whole
@@ -298,6 +335,10 @@ running and waiting. Jobs already waiting under the older version keep their pla
 priority jobs go ahead of them, but they can't be moved or paused themselves and they ignore a
 paused queue. Before rolling back, resume anything that is paused.
 
+The same goes for the version with CPU reservations. Jobs running under the version before it
+count as typical ones until they end. Jobs waiting under it start strictly in order, without
+looking at CPU, and small jobs don't go past them.
+
 Drain running and queued commands before upgrading or rolling back between PID-based and
 job-ID-based queue versions. Once the queue is idle, clear abandoned job, wait, and light
 metadata from the outgoing version. Keep the queue directory and the shared lock files in place.
@@ -309,5 +350,5 @@ reboot.
 Run `python3 -m unittest discover -s tests -v`. The suite uses isolated temporary queue and
 profile directories and covers concurrent scheduling, checkout exclusion, cancellation,
 crashed waiters, slot changes, priorities, moving and pausing jobs, mixed old and new waiters,
-the dashboard keys, fleetctl pass-through, bounded light runs, memory admission, profile retention and
+the dashboard keys, fleetctl pass-through, bounded light runs, CPU and memory admission, estimates, profile retention and
 measurement failures.

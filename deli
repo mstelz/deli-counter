@@ -30,13 +30,17 @@
 # Order. Waiting commands run first come, first served within a priority (low, normal, high).
 # deli-scheduler explains the rules. A file named `paused` in the queue holds every waiter back.
 #
+# Room. A waiting command starts when a slot is free and its CPU and memory fit beside what is
+# running. Those come from measurements. --cpu 4 --mem 2G is a guess for a command that has none
+# yet: it helps decide when to start and never limits the command.
+#
 # fleetctl schedules its own work and hands local commands to deli itself, so `deli -- fleetctl`
 # runs it directly, without a slot or lock.
 #
 # Runs on Linux and macOS (bash 3.2 or later). macOS needs flock: `brew install flock`.
 #
 # Usage:
-#   deli [--label <text>] [--priority low|normal|high] -- <command> [args...]
+#   deli [--label <text>] [--priority low|normal|high] [--cpu <cores>] [--mem <size>] -- <command> [args...]
 #   deli --status
 #   deli --move <job> top|up|down|bottom      reorder a waiting job; <job> is a pid or job ID
 #   deli --set-priority <job> low|normal|high
@@ -167,7 +171,7 @@ status() {
 }
 
 usage() {
-  echo "usage: $0 [inspect] [--label <text>] [--priority low|normal|high] -- <command> [args...]" >&2
+  echo "usage: $0 [inspect] [--label <text>] [--priority low|normal|high] [--cpu N] [--mem 2G] -- <command> [args...]" >&2
   echo "       $0 --status   |   $0 --slots [N]   |   $0 --pause [<job>]   |   $0 --resume [<job>]" >&2
   echo "       $0 --move <job> top|up|down|bottom   |   $0 --set-priority <job> low|normal|high" >&2
 }
@@ -246,6 +250,8 @@ while [ $# -gt 1 ]; do
     --label) LABEL="$2" ;;
     # The scheduler, or an inner deli that fleetctl starts, reads it from the environment.
     --priority) export DELI_PRIORITY="$2" ;;
+    --cpu|--cores) export DELI_CPU="$2" ;;
+    --mem|--memory) export DELI_MEM="$2" ;;
     *) break ;;
   esac
   shift 2
