@@ -160,9 +160,10 @@ class PriorityTests(base.QueueTests):
         self.drain(first, old)
 
     def test_aging_stops_a_stream_of_high_priority_jobs(self):
-        self.env['DELI_AGING_SECONDS'] = '.5'
         jobs = [self.busy_queue(), self.queue_up('n')]
+        # Each job applies its own limit when it queues, so a slow machine cannot age `n` before h1.
         jobs.append(self.queue_up('h1', '--priority', 'high'))
+        self.env['DELI_AGING_SECONDS'] = '.5'
         time.sleep(.6)
         jobs += [self.queue_up(name, '--priority', 'high') for name in ('h2', 'h3')]
         self.assertEqual(self.drain(*jobs), ['first', 'h1', 'n', 'h2', 'h3'])
