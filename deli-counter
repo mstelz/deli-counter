@@ -594,7 +594,7 @@ class DemoSampler:
     finished: int = 3
     history: deque = field(default_factory=deque)
     start_time: float = field(default_factory=time.time)
-    toggles: dict = field(default_factory=lambda: {"skip-light": True, "auto-measure": False})
+    toggles: dict = field(default_factory=lambda: {"skip-light": True, "auto-measure": True})
 
     def __post_init__(self):
         t = self.start_time
@@ -617,56 +617,47 @@ class DemoSampler:
         ], maxlen=500)
 
     def sample(self):
-        now = time.time()
-        e1 = Entry(
-            pid=42310, label="pastrami-on-rye", command="slice --paper-thin /dev/brisket",
-            submitted=self.start_time - 47, run_start=self.start_time - 42, slot=1,
-            checkout="/kitchen/prep-station",
-            cpu=185.0, rss=412 * 1024 * 1024, nprocs=8
-        )
-        e2 = Entry(
-            pid=42405, label="reuben-grill", command="press --swiss --sauerkraut --russian",
-            submitted=self.start_time - 87, run_start=self.start_time - 75, slot=2,
-            checkout="/kitchen/hot-press",
-            cpu=94.0, rss=285 * 1024 * 1024, nprocs=4
-        )
-        e3 = Entry(
-            pid=42512, label="pickle-barrel", command="ferment --garlic-dill --full-sour",
-            submitted=self.start_time - 20, run_start=self.start_time - 18, slot=3,
-            checkout="/kitchen/brine-vat",
-            cpu=240.0, rss=620 * 1024 * 1024, nprocs=6
-        )
-        slots = {}
-        for i in range(1, self.nslots + 1):
-            if i == 1:
-                slots[1] = e1
-            elif i == 2:
-                slots[2] = e2
-            elif i == 3 and self.nslots >= 3:
-                slots[3] = e3
-            else:
-                slots[i] = None
-
-        w1 = Entry(
-            pid=42601, label="triple-decker", command="stack --club --toothpicks=frilly",
-            submitted=self.start_time - 35, checkout_wait=False,
-            checkout="/kitchen/assembly", priority="high"
-        )
-        w2 = Entry(
-            pid=42680, label="hold-the-mayo", command="spread --spicy-brown-mustard-only",
-            submitted=self.start_time - 14, checkout_wait=True,
-            checkout="/kitchen/prep-station", blocked_by=1
-        )
-        waiting = [w1, w2]
-
+        now, t = time.time(), self.start_time
+        gib = 1024 ** 3
+        running = [
+            Entry(pid=42310, label="pastrami-on-rye", command="slice --paper-thin /dev/brisket",
+                  submitted=t - 214, run_start=t - 192, checkout="/kitchen/prep-station",
+                  cpu=612.0, rss=int(4.2 * gib), nprocs=14),
+            Entry(pid=42405, label="reuben-grill", command="press --swiss --sauerkraut --russian",
+                  submitted=t - 95, run_start=t - 83, checkout="/kitchen/hot-press",
+                  cpu=384.0, rss=int(6.8 * gib), nprocs=9),
+            # Small, so it went past the large ones that are waiting.
+            Entry(pid=42733, label="pickle-barrel", command="ferment --garlic-dill --full-sour",
+                  submitted=t - 21, run_start=t - 19, checkout="/kitchen/brine-vat",
+                  cpu=96.0, rss=int(.4 * gib), nprocs=3),
+        ]
+        slots = dict.fromkeys(range(1, self.nslots + 1))
+        for i, e in zip(slots, running):
+            e.slot, slots[i] = i, e
+        light = [Entry(pid=42790, label="toothpick-check", command="count --toothpicks=frilly",
+                       submitted=t - 2, run_start=t - 2, checkout="/kitchen/garnish",
+                       cpu=88.0, rss=84 * 1024 ** 2, nprocs=1)]
+        waiting = [
+            Entry(pid=42601, label="catering-platter", command="assemble --serves 200 --with-coleslaw",
+                  submitted=t - 164, reason="waiting for available memory",
+                  checkout="/kitchen/catering", priority="high"),
+            Entry(pid=42655, label="brisket-smoker", command="smoke --low --slow --all-racks",
+                  submitted=t - 121, checkout="/kitchen/smokehouse",
+                  reason=f"waiting for CPU: {NCPU + 4} of {NCPU} cores would be needed with what is running"),
+            Entry(pid=42680, label="hold-the-mayo", command="spread --spicy-brown-mustard-only",
+                  submitted=t - 74, reason="waiting for its checkout", checkout_wait=True,
+                  checkout="/kitchen/prep-station", blocked_by=1),
+            Entry(pid=42702, label="day-old-bagels", command="toast --twice --everything",
+                  submitted=t - 58, checkout="/kitchen/bakery", priority="low", paused=True),
+        ]
         mach = {
-            "load": (2.8, 2.1, 1.4),
-            "mem_total": 32 * 1024 * 1024 * 1024,
-            "mem_avail": int(12.4 * 1024 * 1024 * 1024),
-            "swap_used": int(1.1 * 1024 * 1024 * 1024),
-            "swap_total": 8 * 1024 * 1024 * 1024,
+            "load": (12.6, 11.2, 8.4),
+            "mem_total": 32 * gib,
+            "mem_avail": int(14.6 * gib),
+            "swap_used": int(1.1 * gib),
+            "swap_total": 8 * gib,
         }
-        return Snapshot(now, self.nslots, slots, waiting, mach, ok=True, toggles=dict(self.toggles))
+        return Snapshot(now, self.nslots, slots, waiting, mach, ok=True, toggles=dict(self.toggles), light=light)
 
 
 # ---------------------------------------------------------------- formatting
@@ -849,15 +840,17 @@ def top_rows(snap, picked=None):
     if not snap.waiting:
         rows.append([("  nothing queued", "dim")])
     for n, e in enumerate(snap.waiting, 1):
+        # The scheduler's reasons already say "waiting for", which this row says too.
+        on = ("resume (paused)" if e.paused else "the paused queue" if snap.paused
+              else re.sub(r"^waiting (for )?", "", e.reason) if e.reason else "a slot" if not e.checkout_wait
+              else f"its checkout (slot {e.blocked_by})" if e.blocked_by else "its checkout")
         rows.append([
             (f"❯ #{n:<2} ", "pick") if key_of(e) == picked else (f"  #{n:<2} ", ""),
             (f"{e.label:<24.24} ", "wait"),
             (f"{'' if e.priority == 'normal' else e.priority:<5}", "warn" if e.priority == "high" else "dim"),
             ("waiting ", "dim"), (f"{dur(snap.at - e.submitted):>7}", ""),
-            ("  on ", "dim"),
-            ("resume (paused)" if e.paused else "the paused queue" if snap.paused else e.reason if e.reason else "a slot" if not e.checkout_wait
-             else f"its checkout (slot {e.blocked_by})" if e.blocked_by
-             else "its checkout", "check" if e.checkout_wait else ""),
+            ("  " if on.startswith(("position", "so that")) else "  on ", "dim"),
+            (on, "check" if e.checkout_wait else ""),
             (f"  pid {e.pid}", "dim"),
         ])
         rows.append([("      ", ""), (e.command, "dim")])

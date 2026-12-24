@@ -9,7 +9,25 @@ This is a small fix for that:
 - `deli-counter` is a terminal dashboard showing what's running, what's waiting, and how loaded
   the machine is.
 
-![deli-counter](screenshots/deli-counter.png)
+![The deli-counter dashboard with three running jobs, one light run and four waiting jobs](screenshots/deli-counter.png)
+
+What it does:
+
+- **Slots:** only as many heavy commands run at once as you allow, in a fair order. Two runs in
+  one git checkout never overlap.
+- **[Room for each job](#room-for-each-job):** a command starts only when its CPU and memory fit
+  beside what is already running.
+- **[Measuring](#measuring-a-command-deli-inspect):** deli learns what your commands really use.
+  You can give an estimate for a new one.
+- **Small jobs go first when a large one doesn't fit yet,** for a limited time, so free slots get
+  used and the large job still gets its turn.
+- **Light commands skip the slots,** so a two-second test doesn't wait behind a build.
+- **[Changing the order](#changing-the-order):** set priorities, move or pause waiting jobs, or
+  pause the whole queue.
+- **[Programs left running](#programs-left-running)** by finished jobs, such as emulators and
+  build daemons, still count. deli lists them and never stops them. (Linux)
+- **[Works with agents](#getting-agents-to-use-it):** comes with a Claude Code skill, and with text
+  to paste into the instructions of other agents.
 
 Works on Linux and macOS. On macOS the only thing you may need to add is `flock`, and the
 installer offers to `brew install flock` for you.
@@ -144,6 +162,20 @@ large job is next. A job known to run longer than the limit never goes past.
 - Light runs don't wait for CPU. They hold back only for a large job that is past its limit and
   short of memory.
 
+### Programs left running
+
+On Linux, daemons and emulators that detach from a command still count for it, in measurements
+too. If they outlive the command, `deli --status` lists them:
+
+```
+left running by finished jobs:
+  1.5G with swap · job 40204332 · java (pid 42875), java (pid 42912)
+```
+
+Their CPU and memory hold back further commands while another one is running. With nothing else
+running a command starts anyway, so a forgotten daemon cannot stop the queue. deli never stops
+these programs. It recognizes them by the `DELI_JOB` variable they inherit.
+
 ### With fleetctl
 
 `fleetctl` does its own scheduling and gives local work to deli itself, so don't wrap it.
@@ -163,11 +195,6 @@ still waits for the checkout lock if it runs in a different checkout.
   resident memory is not counted twice, and a command using more than it reserved counts for
   what it uses, swapped-out memory included. Reservations reduce the risk of overload; they do
   not limit a running command.
-- On Linux, daemons and emulators that detach from a command still count for it, in measurements
-  too. If they outlive the command, `deli --status` lists them under "left running by finished
-  jobs", and their CPU and memory hold back further commands while another one is running. With
-  nothing else running a command starts anyway, so a forgotten daemon cannot stop the queue.
-  deli never stops these programs. It recognizes them by the `DELI_JOB` variable they inherit.
 - Light commands share an allowance of two concurrent runs, separate from the heavy slots.
   They also obey memory admission and checkout locks. The terminal, status command and
   dashboard explain whether a command is waiting for its checkout, its turn, memory, CPU, a slot,
@@ -192,6 +219,8 @@ deli inspect --list                 # everything measured on this machine
 deli inspect --storage              # prune old data and show bytes, profiles and runs
 deli inspect --forget -- npm test
 ```
+
+![deli inspect showing one measured command and the list of everything measured](screenshots/deli-inspect.png)
 
 It records wall time, CPU time, peak cores and peak memory of the whole process tree, and puts
 the command in a class for this machine:
@@ -295,12 +324,17 @@ Leave the queue's order alone: no `--priority high`, `--move` or `--pause` unles
 ```bash
 deli-counter           # full screen, updates every second
 deli-counter --once    # print a snapshot and exit
+deli-counter --demo    # try it with made-up jobs; your queue is not touched
 ```
 
 The top line shows slots in use, how many runs are waiting, load, and free memory. The line
 under it tells you in plain words whether the machine has room for more slots or is already
 overloaded. The third line shows the two toggles. Press `?` in the dashboard for what every
 number means.
+
+Below that are the running jobs with their CPU and memory, the light runs, and the waiting jobs in
+order. Each waiting job shows what it is waiting for: memory, CPU, a slot, its checkout, its turn
+or being resumed.
 
 Keys:
 

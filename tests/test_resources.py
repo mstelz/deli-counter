@@ -59,6 +59,19 @@ class CpuTests(unittest.TestCase):
         self.assertIn('reservations', scheduler.memory_reason(300, active, machine, {(None, 1): 700}))
 
 
+class DashboardTests(unittest.TestCase):
+    def test_the_demo_shows_what_each_job_waits_for(self):
+        snap = inspect.dc.DemoSampler().sample()
+        snap.waiting += [inspect.dc.Entry(1, 'next', '', time.time(), reason='position 5 in slot queue'),
+                         inspect.dc.Entry(2, 'last', '', time.time(), reason='waiting so that a larger job can start')]
+        text = '\n'.join(''.join(part for part, _ in row) for row in inspect.dc.top_rows(snap))
+        for shown in ('LIGHT RUNS', '  on available memory', '  on CPU: ', '  on its checkout', '  on resume (paused)',
+                      's  position 5 in slot queue', 'so that a larger job can start'):
+            self.assertIn(shown, text)
+        self.assertNotIn('on waiting', text)
+        self.assertNotIn('waiting so', text)
+
+
 class RoomTests(unittest.TestCase):
     """The passing rules on made-up jobs, without waiting for real clocks."""
 
