@@ -219,13 +219,22 @@ def save_jobs(root, jobs):
 
 
 def job_processes(dc, here, jobs, own=None):
-    """(processes, owner of each, pids that finished jobs left running), seen from namespace `here`."""
+    """(processes, owner of each, pids that finished jobs left running), seen from namespace `here`.
+    A program that a finished job left, but which now works for a running one, belongs to that one."""
     procs = dc.read_procs()
     pids = {j['pid']: j['id'] for j in jobs if j.get('pid_namespace') == here}
     own = own or {}
     owner = dc.owners(procs, {**pids, **own})
     live = {j['id'] for j in jobs} | set(own.values())
-    return procs, owner, [pid for pid, (job_id, _) in owner.items() if job_id not in live]
+    left = [pid for pid, (job_id, _) in owner.items() if job_id not in live]
+    if left:
+        dc.forget_checkouts(procs)
+        running = {dc.checkout_of(j['pid']): j['id'] for j in jobs if j['active'] and j['pid'] in pids}
+        running.pop(None, None)
+        taken = dc.adopted(procs, {pid: owner[pid] for pid in left}, running)
+        owner.update({pid: (job_id, True) for pid, job_id in taken.items()})
+        left = [pid for pid in left if pid not in taken]
+    return procs, owner, left
 
 
 class Room:

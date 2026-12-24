@@ -176,6 +176,19 @@ class OwnerTests(unittest.TestCase):
         with patch.object(dc, 'tag_of', tag):
             return dc.owners(procs, jobs), read
 
+    def test_a_daemon_belongs_to_the_checkout_it_works_in(self):
+        dc = inspect.dc
+        # 10 and its child 11 were left by `old`; 12 too, but idles elsewhere. 20 is of `new` itself.
+        procs = {pid: dc.Proc(pid, ppid, 0, 0, 0) for pid, ppid in {10: 1, 11: 10, 12: 1, 13: 12, 20: 5}.items()}
+        owner = {10: ('old', True), 11: ('old', True), 12: ('old', True), 13: ('old', True), 20: ('new', False)}
+        cwd = {10: '/a', 11: '/tools', 12: '/tools', 13: '/tools', 20: '/a'}
+        with patch.object(dc, 'cwd_of', cwd.get), patch.object(dc, 'toplevel', lambda d: d):
+            self.assertEqual(dc.adopted(procs, owner, {'/a': 'new', '/b': 'x'}), {10: 'new', 11: 'new'})
+            self.assertEqual(dc.adopted(procs, owner, {'/b': 'x'}), {})
+            cwd[10] = '/b'  # its next build
+            self.assertEqual(dc.adopted(procs, owner, {'/a': 'new', '/b': 'x'}), {10: 'x', 11: 'x'})
+            self.assertEqual(dc.adopted(procs, owner, {}), {})
+
     def test_parents_first_then_the_job_it_was_started_in(self):
         # 10 is a deli, 11-12 below it. 20 detached from it, 21 below that without a tag (a sandbox).
         # 30 is a deli started by a program that an ended job left behind.
@@ -316,6 +329,87 @@ time.sleep(1.2)
         with patch.object(inspect, 'STATE_DIR', str(self.state)), inspect.Store() as st:
             runs = [r for p in st.profiles.values() if p['cwd'].endswith('measured') for r in p['runs']]
         self.assertGreater(runs[0]['peak_mem'], 150 << 20)
+
+    # What a build daemon does: it outlives the job that started it, and works for whoever asks, in
+    # their folder. `client` asks, waits for the answer and uses nothing itself.
+    DAEMON = """
+import os, sys, time
+from pathlib import Path
+home, x = os.getcwd(), bytearray(150 << 20)
+Path('ready').touch()
+while True:
+    if Path('ask').exists():
+        os.chdir(Path('ask').read_text())
+        end = time.process_time() + 1.6
+        while time.process_time() < end or Path(home, 'hold').exists():
+            for n in range(0, len(x), 4096): x[n] = 1  # keeps it from being swapped out
+            time.sleep(.01)
+        os.chdir(home)
+        os.unlink('ask')
+    time.sleep(.02)
+"""
+    START = """
+import subprocess, sys
+from pathlib import Path
+p = subprocess.Popen([sys.executable, '-c', sys.argv[1]], cwd='../home', start_new_session=True,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+Path('../home/pid').write_text(str(p.pid))
+"""
+    CLIENT = """
+import os, time
+from pathlib import Path
+Path('../home/new').write_text(os.getcwd())
+os.rename('../home/new', '../home/ask')
+while Path('../home/ask').exists(): time.sleep(.02)
+"""
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'reads /proc')
+    def test_a_shared_daemon_counts_for_the_job_it_works_for(self):
+        def start(name, *argv):
+            (self.root / name).mkdir()
+            return self.spawn([sys.executable, ROOT / 'deli-scheduler', 'measure', '', 'off', '--', sys.executable, '-c',
+                               *argv], name, dict(self.env, DELI_MEMORY_CHECK='off', DELI_QUEUE_SLOTS='3'))
+        home = self.root / 'home'
+        home.mkdir()
+        self.finish(start('starter', self.START, self.DAEMON))
+        pid = int((home / 'pid').read_text())
+        self.addCleanup(self.stop, pid)
+        self.wait_for(lambda: (home / 'ready').exists())
+        self.assertGreater(self.usage().left_memory, 150 << 20)
+        (home / 'hold').touch()
+        build = start('build', self.CLIENT)
+        self.wait_for(lambda: os.readlink(f'/proc/{pid}/cwd') == os.path.realpath(self.root / 'build'))
+        bystander = self.go('bystander')
+        self.wait_running(bystander)
+        use, jobs = self.usage(), {j['pid']: j for j in self.jobs()}
+        self.assertEqual(use.left_memory, 0)
+        held = {child: sum(part.get((inspect.dc.pid_namespace(), child.pid), 0) for part in (use.rss, use.swap))
+                for child in (build, bystander)}
+        self.assertGreater(held[build], 150 << 20)
+        self.assertLess(held[bystander], 100 << 20)
+        self.assertEqual(len(jobs), 2)
+        self.assertNotIn('left running', self.waiting())
+        time.sleep(2.5)
+        (home / 'hold').unlink()
+        self.finish(build)
+        # Idle again, so nobody's.
+        self.assertGreater(self.usage().left_memory, 150 << 20)
+        self.end('bystander', bystander)
+        with patch.object(inspect, 'STATE_DIR', str(self.state)), inspect.Store() as st:
+            run = next(r for p in st.profiles.values() if p['cwd'].endswith('build') for r in p['runs'])
+        self.assertGreater(run['peak_mem'], 150 << 20)
+        self.assertGreater(run['cpu'], 1.4)
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'reads /proc')
+    def test_an_idle_program_in_the_checkout_is_not_measured(self):
+        child, _ = self.detach('same')
+        self.finish(child)
+        child = self.spawn([sys.executable, ROOT / 'deli-scheduler', 'measure', '', 'off', '--', sys.executable, '-c',
+                            'import time; time.sleep(1.3)'], 'same', dict(self.env, DELI_MEMORY_CHECK='off'))
+        self.finish(child)
+        with patch.object(inspect, 'STATE_DIR', str(self.state)), inspect.Store() as st:
+            runs = {p['argv'][-1]: r for p in st.profiles.values() if p['cwd'].endswith('same') for r in p['runs']}
+        self.assertLess(runs['import time; time.sleep(1.3)']['peak_mem'], 100 << 20)
 
     def running(self, child):
         return any(j['pid'] == child.pid for j in self.active())

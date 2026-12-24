@@ -176,6 +176,10 @@ Their CPU and memory hold back further commands while another one is running. Wi
 running a command starts anyway, so a forgotten daemon cannot stop the queue. deli never stops
 these programs. It recognizes them by the `DELI_JOB` variable they inherit.
 
+A build daemon, such as Gradle's, stays to serve later builds. While it works in the checkout of a
+running command, it counts for that command, in measurements too. Otherwise a build that reuses a
+daemon would look like the small program that asked for it, and skip the slots.
+
 ### With fleetctl
 
 `fleetctl` does its own scheduling and gives local work to deli itself, so don't wrap it.

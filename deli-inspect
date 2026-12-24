@@ -55,6 +55,7 @@ STORE_VERSION = 1  # bump when the file's shape changes; an older file is read a
 # Class limits, as a share of this machine. A run is light only if it is under every light
 # limit, and heavy if it is over any heavy limit.
 LIGHT_CPU_SECONDS = 15.0  # total CPU time, all processes
+BORROWED_CPU_SECONDS = 1.0  # what a daemon of an earlier job must use before a run counts it
 LIGHT_AVG_CORES = 0.10  # of the machine's cores, but always at least 1 core
 LIGHT_PEAK_CORES = 0.25  # of the machine's cores, but always at least 2 cores
 LIGHT_MEM = 0.05  # of total memory
@@ -217,13 +218,24 @@ def measure(argv):
     job_id = os.environ.get("DELI_JOB", "")
     job_pid = dc.job_record(job_id).get("pid") if job_id.isalnum() else None
 
+    checkout = dc.toplevel(os.getcwd())
+
     def detached(procs):
-        """Daemons and emulators this command started, which are no longer below it."""
+        """(daemons and emulators this command started, which are no longer below it; those that
+        earlier jobs left, and that are working for it now)"""
         if job_pid not in procs:
-            return set()
+            return set(), set()
+        owner = dc.owners(procs, {job_pid: job_id})
         # Start times are only good to a second.
-        return {p for p, (owner, away) in dc.owners(procs, {job_pid: job_id}).items()
-                if away and owner == job_id and procs[p].start >= start - 1}
+        own = {p for p, (job, away) in owner.items() if away and job == job_id and procs[p].start >= start - 1}
+        return own, set(dc.adopted(procs, owner, {checkout: job_id}))
+
+    last_cpu = {}  # every process at the last sample, to count only the work a borrowed one did here
+    borrowed = {}  # pid -> CPU seconds
+    try:
+        last_cpu = {p: q.cpu for p, q in dc.read_procs().items()} if job_pid else {}
+    except Exception:
+        pass
 
     seen_cpu = {}  # pid -> latest CPU seconds, to add up processes that have already ended
     peak_mem = peak_cores = 0.0
@@ -237,10 +249,19 @@ def measure(argv):
             wait = interval
         try:
             procs = dc.read_procs()
-            pids = {p for p in dc.tree(child.pid, dc.children_map(procs)) if p in procs} | detached(procs)
-            peak_mem = max(peak_mem, sum(procs[p].rss for p in pids))
+            pids = {p for p in dc.tree(child.pid, dc.children_map(procs)) if p in procs}
+            own, others = detached(procs)
+            pids |= own
             for p in pids:
                 seen_cpu[p] = procs[p].cpu
+            for p in others - pids:
+                borrowed[p] = borrowed.get(p, 0.0) + max(0.0, procs[p].cpu - last_cpu.get(p, 0.0))
+                # An idle server or emulator that happens to be in this checkout is not part of the run.
+                if borrowed[p] > BORROWED_CPU_SECONDS:
+                    seen_cpu[p] = borrowed[p]
+                    pids.add(p)
+            last_cpu = {p: q.cpu for p, q in procs.items()}
+            peak_mem = max(peak_mem, sum(procs[p].rss for p in pids))
             total, now = sum(seen_cpu.values()), time.time()
             peak_cores = max(peak_cores, (total - prev_total) / max(now - prev_at, 1e-3))
             prev_total, prev_at = total, now

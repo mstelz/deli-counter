@@ -249,18 +249,44 @@ def checkout_of(pid):
     """The checkout deli keys its per-checkout lock on: git toplevel of its cwd, else cwd."""
     if pid in _checkouts:
         return _checkouts[pid]
-    d = cwd_of(pid)
+    top = toplevel(cwd_of(pid))
+    if top is not None:
+        _checkouts[pid] = top
+    return top
+
+
+def toplevel(d):
     if d is None:
         return None
     probe = d
     while not os.path.exists(os.path.join(probe, ".git")):
         parent = os.path.dirname(probe)
         if parent == probe:
-            probe = d
-            break
+            return d
         probe = parent
-    _checkouts[pid] = probe
     return probe
+
+
+def adopted(procs, owner, running):
+    """{pid: job id} for programs of other jobs that are working for a running job now. `running`
+    maps the checkout of each to its job id. A build daemon left by one job serves later ones, and
+    works in the checkout it is building. Runs in one checkout never overlap, so that says whose
+    work it is. What the daemon started comes with it."""
+    ids = set(running.values())
+    away = {pid for pid, (job_id, detached) in owner.items() if detached and job_id not in ids and pid in procs}
+    taken = {}
+    for pid in away:
+        top = toplevel(cwd_of(pid))  # not cached: a daemon moves from build to build
+        if top in running:
+            taken[pid] = running[top]
+    for pid in away - set(taken):
+        above, seen = procs[pid].ppid, set()
+        while above in away and above not in taken and above not in seen:
+            seen.add(above)
+            above = procs[above].ppid
+        if above in taken:
+            taken[pid] = taken[above]
+    return taken
 
 
 def forget_checkouts(live_pids):
@@ -495,11 +521,14 @@ class Sampler:
         dt = now - self.prev_at if self.prev_at else 0.0
         cpu_now = {}
         tagged = {}
-        for pid, (job_id, _) in owners(procs, {}).items():
+        owner = owners(procs, {})
+        for pid, (job_id, _) in owner.items():
             tagged.setdefault(job_id, set()).add(pid)
 
         def measure(e):
             pids = {p for p in tree(e.pid, kids) if p in procs} | tagged.get(e.job_id, set())
+            if e.job_id and e.checkout:
+                pids |= set(adopted(procs, owner, {e.checkout: e.job_id}))
             e.nprocs = len(pids) - 1  # not counting deli itself
             e.rss = sum(procs[p].rss for p in pids)
             total = 0
