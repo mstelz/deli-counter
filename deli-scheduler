@@ -12,6 +12,7 @@ A job starts when it is next in its lane and the machine has room for it: a slot
 Room is judged from what this machine measured. A job that is next but does not fit records when
 that began, in `short`. Jobs behind it that do fit may go first for a limited time, also past
 others that do not fit, after which they wait so that running work drains and the large job starts.
+Even then, a job goes first if measurements say it ends before the running work makes that room.
 """
 import contextlib
 import fcntl
@@ -98,6 +99,7 @@ def cpu_reason(job, active, cores, left=0):
 PRIORITIES = {'low': -1, 'normal': 0, 'high': 1}
 PLACES = ('top', 'up', 'down', 'bottom')
 AGING_SECONDS = 1800
+QUIET_SECONDS = 120
 
 
 def read_priority(text):
@@ -106,11 +108,15 @@ def read_priority(text):
     return text
 
 
-def aging_seconds():
-    value = float(os.environ.get('DELI_AGING_SECONDS', AGING_SECONDS))
+def seconds(name, default):
+    value = float(os.environ.get(name, default))
     if not value >= 0:
-        raise ValueError('aging seconds must not be negative')
+        raise ValueError(f'{name} must not be negative')
     return value
+
+
+def aging_seconds():
+    return seconds('DELI_AGING_SECONDS', AGING_SECONDS)
 
 
 def read_record(handle):
@@ -256,7 +262,7 @@ class Room:
     def usage(self):
         """What the processes of each job use, and those that finished jobs left behind."""
         here, last = self.s.pid_namespace, self.s.last_cpu
-        use = types.SimpleNamespace(rss={}, swap={}, freed=0, left_memory=0, left_cpu=0.0)
+        use = types.SimpleNamespace(rss={}, swap={}, freed={}, left_memory=0, left_cpu=0.0)
         if not here:
             return use
         procs, owner, left = job_processes(self.s.dc, here, self.jobs, {self.s.pid: self.s.job_id})
@@ -267,7 +273,7 @@ class Room:
                 use.rss[key] = use.rss.get(key, 0) + procs[pid].rss
                 use.swap[key] = use.swap.get(key, 0) + self.s.dc.swap_of(pid)
                 # Detached programs may stay when their job ends.
-                use.freed += 0 if detached else procs[pid].rss
+                use.freed[key] = use.freed.get(key, 0) + (0 if detached else procs[pid].rss)
         for pid in left:
             p = procs[pid]
             use.left_memory += p.rss + self.s.dc.swap_of(pid)
@@ -277,34 +283,56 @@ class Room:
         self.s.last_cpu = {(pid, procs[pid].start): (self.now, procs[pid].cpu) for pid in left}
         return use
 
-    def shortage(self, job, alone=False):
-        """Why the job cannot start now, or with `alone`, once everything running has ended."""
-        active = [] if alone else self.active
+    def shortage(self, job, ended=()):
+        """Why the job cannot start now, or once the running jobs in `ended` have ended."""
+        active = [j for j in self.active if j not in ended]
         # Light jobs are small and have their own allowance, so they neither reserve CPU nor wait for it.
         if self.s.check_cpu and job['lane'] == 'slot':
             slots = [j for j in active if j['lane'] == 'slot']
             reason = (cpu_reason(job, slots, self.s.dc.NCPU) or
                       slots and cpu_reason(job, slots, self.s.dc.NCPU, self.usage.left_cpu))
-            if reason:
+            if reason and not self.quiet(job, slots):
                 return reason
         if not self.s.check_memory:
             return ''
         machine = self.machine
-        if alone:
-            machine = dict(machine, mem_avail=machine['mem_avail'] + self.usage.freed)
+        if ended:
+            freed = sum(self.usage.freed.get((j.get('pid_namespace'), j['pid']), 0) for j in ended)
+            machine = dict(machine, mem_avail=machine['mem_avail'] + freed)
         reason = memory_reason(job['memory'], active, machine, self.usage.rss, self.s.fraction,
                                self.usage.swap, self.usage.left_memory)
         if not active and job['memory'] > machine['mem_total'] * self.s.fraction:
             return ''  # larger than the machine: it runs, but only on its own
-        if not active and not alone and self.now - job.get('short', self.now) >= self.s.aging:
+        if not self.active and self.now - job.get('short', self.now) >= self.s.aging:
             return ''  # other programs hold the memory; waiting longer would be forever
         return reason
+
+    def quiet(self, job, slots):
+        """Whether the machine has had cores to spare for a while, whatever the measurements of
+        `slots`, the running jobs, say. Time counts from the last start, since that job may not have
+        shown yet what it uses. A job larger than the machine still runs on its own."""
+        since = [self.s.quiet_since, *(j.get('started') for j in slots)]
+        return (all(since) and self.now - max(since) >= self.s.quiet_seconds
+                and max(j['cpu'] for j in [job, *slots]) <= self.s.dc.NCPU)
 
     def overdue(self, job):
         """Whether a job that does not fit has let others go first for long enough."""
         # Holding work back only helps if the job fits once that work is done.
-        limit = self.s.aging if self.shortage(job, alone=True) else self.s.pass_limit
+        limit = self.s.aging if self.shortage(job, self.active) else self.s.pass_limit
         return self.now - job['short'] >= limit
+
+    def in_time(self, job, large):
+        """Whether the job, at its slowest, ends before the running jobs, at their fastest, make
+        room for the large one. Without measurements the answer is no."""
+        if not job.get('least'):
+            return False
+        ended, end = [], 0
+        for end, n in sorted((j['started'] + j['least'] if j.get('started') and j.get('least') else 0, n)
+                             for n, j in enumerate(self.active)):
+            ended.append(self.active[n])
+            if not self.shortage(large, ended):
+                break
+        return self.now + job['wall'] <= end
 
     def held_by(self, job, ahead):
         """Why the jobs ahead keep this one waiting, or '' if it may go now."""
@@ -319,9 +347,9 @@ class Room:
             large = (other.get('short') or other['lane'] == job['lane']) and self.shortage(other)
             if other['lane'] == job['lane']:
                 # A job that may not pass the others has no limit running until it is next.
-                if not large or other.get('short') and self.overdue(other):
+                if not large or other.get('short') and self.overdue(other) and not self.in_time(job, other):
                     return turn
-            elif large and 'memory' in large and self.overdue(other):
+            elif large and 'memory' in large and self.overdue(other) and not self.in_time(job, other):
                 return 'waiting so that a larger job can start'
         return ''
 
@@ -366,6 +394,8 @@ class Scheduler:
         self.last_cpu = {}  # programs of finished jobs: (pid, start) -> (when, CPU seconds)
         self.priority = read_priority(os.environ.get('DELI_PRIORITY') or 'normal')
         self.aging = aging_seconds()
+        self.quiet_since = None  # when this deli first saw the machine less than half busy, if it still is
+        self.quiet_seconds = seconds('DELI_QUIET_SECONDS', QUIET_SECONDS)
         cores = self.inspect.read_cores(os.environ.get('DELI_CPU'))
         memory = self.inspect.read_size(os.environ.get('DELI_MEM'))
         try:
@@ -378,7 +408,7 @@ class Scheduler:
         self.machine = self.dc.machine()
         cls, why = self.inspect.judge(need['own'], {'cpus': self.dc.NCPU, 'mem_total': self.machine['mem_total']})
         self.light = skip_light == 'on' and mode != 'inspect' and cls == 'light'
-        self.need = {k: need[k] for k in ('cpu', 'peak', 'wall', 'memory')}
+        self.need = {k: need.get(k) for k in ('cpu', 'peak', 'wall', 'memory', 'least')}
         self.memory, self.usual = need['memory'], need['usual']
         # How long smaller jobs may go ahead of one that does not fit. Never longer than aging.
         self.pass_limit = min(self.aging, need['settle'] or self.aging)
@@ -488,7 +518,7 @@ class Scheduler:
         jobs = self.jobs()
         reason = self.checkout_reason(job, jobs) or self.turn_reason(job, jobs)
         if not reason:
-            job['active'] = True
+            job.update(active=True, started=time.time())
         if job != before:
             self.save_job(job)
         waits_on_checkout = not job['ready'] and not job['paused']
@@ -524,6 +554,10 @@ class Scheduler:
         ahead = [j for j in in_order(jobs) if j.get('ready', True) and not j.get('paused')
                  and j['ticket'] < job['ticket']]
         room = Room(self, jobs)
+        if room.machine.get('load', [self.dc.NCPU])[0] >= self.dc.NCPU / 2:
+            self.quiet_since = None
+        elif not self.quiet_since:
+            self.quiet_since = room.now
         reason = room.held_by(job, ahead)
         if reason:
             return reason

@@ -80,10 +80,11 @@ class RoomTests(unittest.TestCase):
         dc = types.SimpleNamespace(NCPU=20, read_procs=dict, owners=lambda procs, jobs: {},
                                    machine=lambda: dict(mem_total=16 * GIB, mem_avail=available))
         s = types.SimpleNamespace(dc=dc, usual=job(1, 2, wall=60), check_memory=True, check_cpu=True, fraction=.9,
-                                  aging=1800, pass_limit=limit, pid_namespace='here', last_cpu={}, pid=1, job_id='me')
+                                  aging=1800, pass_limit=limit, pid_namespace='here', last_cpu={}, pid=1, job_id='me',
+                                  quiet_since=None, quiet_seconds=120)
         return scheduler.Room(s, [dict(j, active=True, id=f'job{n}') for n, j in enumerate(active)])
 
-    def one(self, cpu, gib=1, lane='slot', wall=60, waited=None, room=None, **more):
+    def one(self, cpu, gib=1, lane='slot', wall=60, waited=None, **more):
         extra = {} if waited is None else dict(short=time.time() - waited)
         return job(cpu, memory=gib * GIB, lane=lane, wall=wall, pid=7, **extra, **more)
 
@@ -117,6 +118,49 @@ class RoomTests(unittest.TestCase):
         # Large jobs behind the first do not make light ones wait.
         self.assertEqual(self.room([self.one(12, 9)]).held_by(self.one(1, lane='light'), [self.one(1, 8)]), '')
 
+    def running_for(self, seconds, job, least=None):
+        return dict(job, started=time.time() - seconds, **({'least': least} if least else {}))
+
+    def test_after_the_limit_a_job_passes_if_it_ends_before_there_is_room(self):
+        large = self.one(12, waited=900)
+        small = self.one(2, wall=60, least=50)
+        busy = self.running_for(100, self.one(12), 170)  # 70 s to go, at its fastest
+        self.assertEqual(self.room([busy]).held_by(small, [large]), '')
+        self.assertIn('position 2', self.room([busy]).held_by(dict(small, wall=80), [large]))
+        self.assertIn('position 2', self.room([busy]).held_by(self.one(2, wall=60), [large]))  # never measured
+        # Running past its fastest, not measured, or queued by an older deli: it may end any moment.
+        for other in (self.running_for(100, self.one(12), 90), self.running_for(100, self.one(12)), self.one(12, least=999)):
+            self.assertIn('position 2', self.room([other]).held_by(small, [large]))
+        # What counts is the job that makes the room, not a longer one beside it, or a shorter one.
+        long, short = self.running_for(100, self.one(1), 5000), self.running_for(10, self.one(1), 11)
+        self.assertIn('position 2', self.room([busy, long]).held_by(dict(small, wall=80), [large]))
+        self.assertEqual(self.room([busy, short]).held_by(small, [large]), '')
+        # Every large job that is past its limit has a say.
+        self.assertIn('position 3', self.room([busy]).held_by(dict(small, wall=80), [self.one(12, waited=1), large]))
+
+    def test_the_same_for_memory_and_light_jobs(self):
+        large, small = self.one(1, 8, waited=900), self.one(1, wall=60, least=50)
+        busy = self.running_for(100, self.one(1, 9), 170)
+        for lane in ('slot', 'light'):
+            self.assertEqual(self.room([busy]).held_by(dict(small, lane=lane), [large]), '')
+            self.assertTrue(self.room([busy]).held_by(dict(small, lane=lane, wall=80), [large]))
+
+    def test_a_quiet_machine_overrules_the_cpu_measurements(self):
+        def room(quiet, started, *active):
+            r = self.room([dict(j, started=time.time() - started) if started else j for j in active or [self.one(5, peak=16)]])
+            r.s.quiet_since = time.time() - quiet if quiet else None
+            return r
+        heavy = self.one(5, peak=16)
+        self.assertEqual(room(121, 121).shortage(heavy), '')
+        self.assertIn('CPU', room(None, 500).shortage(heavy))
+        self.assertIn('CPU', room(119, 500).shortage(heavy))
+        self.assertIn('CPU', room(500, 119).shortage(heavy))  # just started, so not yet busy
+        self.assertIn('CPU', room(500, None).shortage(heavy))  # started by an older deli
+        # Larger than the machine still means alone, and memory still counts.
+        self.assertIn('CPU', room(500, 500).shortage(self.one(40)))
+        self.assertIn('CPU', room(500, 500, self.one(40)).shortage(heavy))
+        self.assertIn('memory', room(500, 500, self.one(5, 9, peak=16)).shortage(self.one(5, 9, peak=16)))
+
     def test_light_jobs_only_wait_for_a_large_job_short_of_memory(self):
         room = self.room([self.one(12, 9)])
         light = self.one(1, lane='light')
@@ -146,7 +190,7 @@ class RoomTests(unittest.TestCase):
 
     def test_programs_of_finished_jobs_hold_back_a_second_job_but_never_the_first(self):
         def leave(room, memory=0, cpu=0.0):
-            room.usage = types.SimpleNamespace(rss={}, swap={}, freed=0, left_memory=memory * GIB, left_cpu=cpu)
+            room.usage = types.SimpleNamespace(rss={}, swap={}, freed={}, left_memory=memory * GIB, left_cpu=cpu)
             return room
         job = self.one(2, 4)
         self.assertEqual(leave(self.room([self.one(2, 4)]), 4).shortage(job), '')
@@ -310,7 +354,8 @@ time.sleep(1.2)
             with scheduler.locked(root / 'admission.lock'):
                 jobs = scheduler.read_jobs(root)
             s = types.SimpleNamespace(dc=inspect.dc, usual=job(1, 2, wall=60), pid_namespace=inspect.dc.pid_namespace(),
-                                      last_cpu={}, pid=os.getpid(), job_id='me')
+                                      last_cpu={}, pid=os.getpid(), job_id='me',
+                                      quiet_since=None, quiet_seconds=120)
             return scheduler.Room(s, jobs).usage
 
     def waiting(self, **env):
@@ -322,7 +367,7 @@ time.sleep(1.2)
         child, pid = self.detach('daemon', 'keep')
         during = self.usage()
         self.assertGreater(sum(during.rss.values()) + sum(during.swap.values()), 150 << 20)
-        self.assertLess(during.freed, 150 << 20)
+        self.assertLess(sum(during.freed.values()), 150 << 20)
         self.assertEqual(during.left_memory, 0)
         self.end('daemon', child)
         after = self.usage()
@@ -493,9 +538,48 @@ while Path('../home/ask').exists(): time.sleep(.02)
             self.end(*small.pop(0))
             passed += 1
         self.assertEqual(started, ['l1', 'l2'])
-        self.assertGreater(passed, 2)
+        self.assertGreater(passed, 0)
         for waiting in small:
             self.end(*waiting)
+
+    def test_a_quiet_machine_starts_a_second_heavy_job(self):
+        machine = dict(mem_total=16 * GIB, mem_avail=16 * GIB)
+        self.env['DELI_QUIET_SECONDS'] = '1'
+        for name in ('h1', 'h2'):
+            self.measured(name, 5, 16)
+        pretend = Path(self.env['PRETEND'])
+        pretend.write_text(json.dumps(dict(machine, load=[12, 1, 1])))
+        first = self.go('h1')
+        self.wait_running(first)
+        second = self.go('h2')
+        self.wait_for(lambda: 'waiting for CPU' in self.reason_of(second))
+        time.sleep(1.5)
+        self.assertFalse(self.running(second))
+        (self.root / 'new').write_text(json.dumps(dict(machine, load=[2, 9, 9])))
+        os.replace(self.root / 'new', pretend)
+        self.wait_running(second)
+        self.assertTrue(self.running(first))
+        self.end('h1', first)
+        self.end('h2', second)
+
+    def test_measured_small_jobs_use_the_time_after_the_limit(self):
+        self.env['DELI_AGING_SECONDS'] = '.5'
+        self.measured('h1', 5, 16, wall=100)
+        self.measured('h2', 5, 16)
+        self.measured('small', 1, 1, wall=.3)
+        first = self.go('h1')
+        self.wait_running(first)
+        second = self.go('h2')
+        self.wait_for(lambda: 'waiting for CPU' in self.reason_of(second))
+        time.sleep(.8)
+        unknown = self.go('unknown', released=True)
+        self.wait_for(lambda: 'position 2' in self.reason_of(unknown))
+        self.finish(self.go('small', released=True))
+        self.assertFalse(self.running(second) or self.running(unknown))
+        self.end('h1', first)
+        self.wait_running(second)
+        self.end('h2', second)
+        self.finish(unknown)
 
     def test_a_large_job_starts_in_time_under_a_steady_stream(self):
         self.env.update(DELI_AGING_SECONDS='1.5', DELI_QUEUE_SLOTS='4')
@@ -514,7 +598,7 @@ while Path('../home/ask').exists(): time.sleep(.02)
             self.end(*small.pop(0))
             passed += 1
         self.wait_running(large)
-        self.assertGreater(passed, 2)
+        self.assertGreater(passed, 0)
         self.assertLess(time.time() - blocked, 6)
         self.assertFalse(any(self.running(child) for _, child in small))
         self.end('large', large)

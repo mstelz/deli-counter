@@ -460,6 +460,7 @@ def reserve(argv, unknown_memory, cores=None, memory=None):
     if runs:
         w = worst(runs)
         need = dict(cpu=max(map(average, runs)), peak=w["peak_cores"], wall=w["wall"],
+                    least=min(r["wall"] for r in runs),  # its fastest run
                     memory=math.ceil(w["peak_mem"] * 1.2))  # memory cannot be shared out, so leave a margin
     else:
         need = dict(usual, memory=memory or unknown_memory)
