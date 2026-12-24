@@ -129,11 +129,13 @@ next run doesn't need one.
 - **Memory:** 120% of the measured peak, or the estimate as given.
 - **More than the whole machine** means the job runs, but on its own.
 
-**Small jobs go past a large one that doesn't fit yet,** for a limited time. The limit is how
+**Small jobs go past large ones that don't fit yet,** for a limited time. The limit is how
 long 95% of this machine's recorded runs take, and at most 30 minutes (30 minutes until there are
 20 recorded runs). After that nothing behind the large job starts, running work drains, and the
 large job is next. A job known to run longer than the limit never goes past.
 
+- Each large job has its own limit. It starts once deli finds that the job could go now but doesn't
+  fit. A job that does fit is never passed, so everything behind it waits with it.
 - Higher priority still goes first. Passing only happens where the next job in line can't start.
 - A paused job holds nobody up. Pausing a job or moving it down restarts its limit.
 - When other programs hold the memory, stopping the queue wouldn't free it. Smaller jobs then

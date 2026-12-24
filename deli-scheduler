@@ -10,8 +10,8 @@ waiting on each other in a circle.
 
 A job starts when it is next in its lane and the machine has room for it: a slot, memory and CPU.
 Room is judged from what this machine measured. A job that is next but does not fit records when
-that began, in `short`. Jobs behind it that do fit may go first for a limited time, after which
-they wait so that running work drains and the large job starts.
+that began, in `short`. Jobs behind it that do fit may go first for a limited time, also past
+others that do not fit, after which they wait so that running work drains and the large job starts.
 """
 import contextlib
 import fcntl
@@ -301,13 +301,16 @@ class Room:
         """Why the jobs ahead keep this one waiting, or '' if it may go now."""
         same = [j for j in ahead if j['lane'] == job['lane']]
         turn = f'position {len(same) + 1} in {job["lane"]} queue'
-        # Only a job that was next and did not fit can be passed.
-        if any(not j.get('short') for j in same) or same and job['wall'] > self.s.pass_limit:
+        # Passing starts once the next job has found that it does not fit, which starts its limit.
+        # Jobs from before CPU reservations, which record no `cpu`, are never passed.
+        if same and (not same[0].get('short') or any('cpu' not in j for j in same)
+                     or job['wall'] > self.s.pass_limit):
             return turn
         for other in ahead:
-            large = other.get('short') and self.shortage(other)
+            large = (other.get('short') or other['lane'] == job['lane']) and self.shortage(other)
             if other['lane'] == job['lane']:
-                if not large or self.overdue(other):
+                # A job that may not pass the others has no limit running until it is next.
+                if not large or other.get('short') and self.overdue(other):
                     return turn
             elif large and 'memory' in large and self.overdue(other):
                 return 'waiting so that a larger job can start'

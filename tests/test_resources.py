@@ -85,6 +85,24 @@ class RoomTests(unittest.TestCase):
         # A job ahead that fits is never passed.
         self.assertIn('position 2', room.held_by(small, [self.one(3, waited=1)]))
 
+    def test_a_small_job_passes_every_large_one(self):
+        room, small, large = self.room([self.one(12)]), self.one(2), self.one(12)
+        first = self.one(12, waited=299)
+        self.assertEqual(room.held_by(small, [first, large, large]), '')
+        # One that fits is not passed, wherever it stands.
+        self.assertIn('position 3', room.held_by(small, [first, self.one(3)]))
+        self.assertIn('position 4', room.held_by(small, [first, large, self.one(3)]))
+        # The limit of the first holds everything behind it, and so does one that ran out earlier.
+        self.assertIn('position 3', room.held_by(small, [self.one(12, waited=301), large]))
+        self.assertIn('position 3', room.held_by(small, [first, self.one(12, waited=301)]))
+        # The first has to have started its limit.
+        self.assertIn('position 3', room.held_by(small, [large, first]))
+        # Queued by a deli that does not record its CPU.
+        old = {k: v for k, v in large.items() if k not in ('cpu', 'peak', 'wall')}
+        self.assertIn('position 3', room.held_by(small, [first, old]))
+        # Large jobs behind the first do not make light ones wait.
+        self.assertEqual(self.room([self.one(12, 9)]).held_by(self.one(1, lane='light'), [self.one(1, 8)]), '')
+
     def test_light_jobs_only_wait_for_a_large_job_short_of_memory(self):
         room = self.room([self.one(12, 9)])
         light = self.one(1, lane='light')
@@ -309,6 +327,53 @@ time.sleep(1.2)
         self.end('h1', first)
         self.wait_running(second)
         self.end('h2', second)
+
+    def test_a_small_job_passes_two_large_ones_which_then_start_in_order(self):
+        for name in ('h1', 'h2', 'h3'):
+            self.measured(name, 5, 16)
+        first = self.go('h1')
+        self.wait_running(first)
+        second = self.go('h2')
+        self.wait_for(lambda: 'waiting for CPU' in self.reason_of(second))
+        third = self.go('h3')
+        self.wait_for(lambda: 'waiting for CPU' in self.reason_of(third))
+        self.finish(self.go('small', 2, released=True))
+        self.assertTrue(self.running(first))
+        self.assertFalse(self.running(second) or self.running(third))
+        self.end('h1', first)
+        self.wait_running(second)
+        self.wait_for(lambda: 'waiting for CPU' in self.reason_of(third))
+        self.end('h2', second)
+        self.wait_running(third)
+        self.end('h3', third)
+
+    def test_two_large_jobs_start_in_time_under_a_steady_stream(self):
+        self.env.update(DELI_AGING_SECONDS='1.5', DELI_QUEUE_SLOTS='4')
+        first = self.go('s0', 6)
+        self.wait_running(first)
+        large = [('l1', self.go('l1', 20))]
+        self.wait_for(lambda: 'CPU' in self.reason_of(large[0][1]))
+        large.append(('l2', self.go('l2', 20)))
+        small, passed, started = [('s0', first)], 0, []
+        for n in range(1, 80):
+            small.append((f's{n}', self.go(f's{n}', 6)))
+            time.sleep(.1)
+            self.wait_for(lambda: self.running(small[0][1]) or self.running(large[0][1]))
+            if self.running(large[0][1]):
+                self.assertFalse(any(self.running(child) for _, child in small))
+                started.append(large[0][0])
+                self.end(*large.pop(0))
+                if not large:
+                    break
+                self.wait_for(lambda: self.running(small[0][1]) or self.running(large[0][1]))
+                if self.running(large[0][1]):
+                    continue
+            self.end(*small.pop(0))
+            passed += 1
+        self.assertEqual(started, ['l1', 'l2'])
+        self.assertGreater(passed, 2)
+        for waiting in small:
+            self.end(*waiting)
 
     def test_a_large_job_starts_in_time_under_a_steady_stream(self):
         self.env.update(DELI_AGING_SECONDS='1.5', DELI_QUEUE_SLOTS='4')
