@@ -256,10 +256,12 @@ def checkout_of(pid):
 
 
 def toplevel(d):
+    """The git checkout `d` is in, else `d` itself. Like git, passes over a .git folder that is not
+    a repository. In a worktree or submodule .git is a file."""
     if d is None:
         return None
     probe = d
-    while not os.path.exists(os.path.join(probe, ".git")):
+    while not (os.path.isfile(os.path.join(probe, ".git")) or os.path.exists(os.path.join(probe, ".git", "HEAD"))):
         parent = os.path.dirname(probe)
         if parent == probe:
             return d

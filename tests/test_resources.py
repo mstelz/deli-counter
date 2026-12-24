@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import types
 import unittest
@@ -160,6 +161,20 @@ class RoomTests(unittest.TestCase):
         key = (None, 1)
         self.assertEqual(scheduler.memory_reason(300, active, machine, {key: 100}), '')
         self.assertIn('reservations', scheduler.memory_reason(300, active, machine, {key: 100}, swap={key: 600}))
+
+
+class CheckoutTests(unittest.TestCase):
+    def test_only_real_repositories_are_checkouts(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(os.path.realpath(d))
+            work = root / 'repo' / 'src'
+            work.mkdir(parents=True)
+            (root / '.git').mkdir()  # empty, so git passes over it
+            self.assertEqual(inspect.dc.toplevel(str(work)), str(work))
+            subprocess.run(['git', 'init', '-q', str(root / 'repo')], check=True)
+            self.assertEqual(inspect.dc.toplevel(str(work)), str(root / 'repo'))
+            (work / '.git').write_text('gitdir: elsewhere')  # a worktree or submodule
+            self.assertEqual(inspect.dc.toplevel(str(work)), str(work))
 
 
 class OwnerTests(unittest.TestCase):
