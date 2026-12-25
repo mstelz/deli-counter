@@ -99,7 +99,7 @@ def cpu_reason(job, active, cores, left=0):
 PRIORITIES = {'low': -1, 'normal': 0, 'high': 1}
 PLACES = ('top', 'up', 'down', 'bottom')
 AGING_SECONDS = 1800
-QUIET_SECONDS = 120
+SETTLE_SECONDS = 120
 
 
 def read_priority(text):
@@ -291,7 +291,7 @@ class Room:
             slots = [j for j in active if j['lane'] == 'slot']
             reason = (cpu_reason(job, slots, self.s.dc.NCPU) or
                       slots and cpu_reason(job, slots, self.s.dc.NCPU, self.usage.left_cpu))
-            if reason and not self.quiet(job, slots):
+            if reason and not self.cores_free(job, slots):
                 return reason
         if not self.s.check_memory:
             return ''
@@ -307,13 +307,17 @@ class Room:
             return ''  # other programs hold the memory; waiting longer would be forever
         return reason
 
-    def quiet(self, job, slots):
-        """Whether the machine has had cores to spare for a while, whatever the measurements of
-        `slots`, the running jobs, say. Time counts from the last start, since that job may not have
-        shown yet what it uses. A job larger than the machine still runs on its own."""
-        since = [self.s.quiet_since, *(j.get('started') for j in slots)]
-        return (all(since) and self.now - max(since) >= self.s.quiet_seconds
-                and max(j['cpu'] for j in [job, *slots]) <= self.s.dc.NCPU)
+    def cores_free(self, job, slots):
+        """Whether the cores that are really free have room for the job, whatever the worst runs of
+        `slots`, the running jobs, say. The load shows what a job uses only once it has run for a
+        while, so until then its average counts on top. A job larger than the machine still runs
+        on its own."""
+        if not all(j.get('started') for j in slots):
+            return False  # started by an older deli, perhaps just now
+        cores = self.s.dc.NCPU
+        settling = sum(j['cpu'] for j in slots if self.now - j['started'] < self.s.settle_seconds)
+        load = self.machine.get('load', [cores])[0]
+        return max(j['cpu'] for j in [job, *slots]) <= cores and load + settling + job['cpu'] <= cores
 
     def overdue(self, job):
         """Whether a job that does not fit has let others go first for long enough."""
@@ -394,8 +398,7 @@ class Scheduler:
         self.last_cpu = {}  # programs of finished jobs: (pid, start) -> (when, CPU seconds)
         self.priority = read_priority(os.environ.get('DELI_PRIORITY') or 'normal')
         self.aging = aging_seconds()
-        self.quiet_since = None  # when this deli first saw the machine less than half busy, if it still is
-        self.quiet_seconds = seconds('DELI_QUIET_SECONDS', QUIET_SECONDS)
+        self.settle_seconds = seconds('DELI_SETTLE_SECONDS', SETTLE_SECONDS)
         cores = self.inspect.read_cores(os.environ.get('DELI_CPU'))
         memory = self.inspect.read_size(os.environ.get('DELI_MEM'))
         try:
@@ -554,10 +557,6 @@ class Scheduler:
         ahead = [j for j in in_order(jobs) if j.get('ready', True) and not j.get('paused')
                  and j['ticket'] < job['ticket']]
         room = Room(self, jobs)
-        if room.machine.get('load', [self.dc.NCPU])[0] >= self.dc.NCPU / 2:
-            self.quiet_since = None
-        elif not self.quiet_since:
-            self.quiet_since = room.now
         reason = room.held_by(job, ahead)
         if reason:
             return reason

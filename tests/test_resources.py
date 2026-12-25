@@ -81,7 +81,7 @@ class RoomTests(unittest.TestCase):
                                    machine=lambda: dict(mem_total=16 * GIB, mem_avail=available))
         s = types.SimpleNamespace(dc=dc, usual=job(1, 2, wall=60), check_memory=True, check_cpu=True, fraction=.9,
                                   aging=1800, pass_limit=limit, pid_namespace='here', last_cpu={}, pid=1, job_id='me',
-                                  quiet_since=None, quiet_seconds=120)
+                                  settle_seconds=120)
         return scheduler.Room(s, [dict(j, active=True, id=f'job{n}') for n, j in enumerate(active)])
 
     def one(self, cpu, gib=1, lane='slot', wall=60, waited=None, **more):
@@ -145,21 +145,34 @@ class RoomTests(unittest.TestCase):
             self.assertEqual(self.room([busy]).held_by(dict(small, lane=lane), [large]), '')
             self.assertTrue(self.room([busy]).held_by(dict(small, lane=lane, wall=80), [large]))
 
-    def test_a_quiet_machine_overrules_the_cpu_measurements(self):
-        def room(quiet, started, *active):
+    def test_free_cores_overrule_the_cpu_measurements(self):
+        def room(load, started, *active):
             r = self.room([dict(j, started=time.time() - started) if started else j for j in active or [self.one(5, peak=16)]])
-            r.s.quiet_since = time.time() - quiet if quiet else None
+            machine = r.s.dc.machine()
+            r.s.dc.machine = lambda: dict(machine, load=[load, 0, 0])
             return r
         heavy = self.one(5, peak=16)
-        self.assertEqual(room(121, 121).shortage(heavy), '')
-        self.assertIn('CPU', room(None, 500).shortage(heavy))
-        self.assertIn('CPU', room(119, 500).shortage(heavy))
-        self.assertIn('CPU', room(500, 119).shortage(heavy))  # just started, so not yet busy
-        self.assertIn('CPU', room(500, None).shortage(heavy))  # started by an older deli
+        self.assertEqual(room(15, 121).shortage(heavy), '')
+        self.assertIn('CPU', room(15.1, 121).shortage(heavy))
+        # The load does not show yet what a job that just started uses.
+        self.assertEqual(room(10, 5).shortage(heavy), '')
+        self.assertIn('CPU', room(10.1, 5).shortage(heavy))
+        self.assertIn('CPU', room(0, None).shortage(heavy))  # started by an older deli
         # Larger than the machine still means alone, and memory still counts.
-        self.assertIn('CPU', room(500, 500).shortage(self.one(40)))
-        self.assertIn('CPU', room(500, 500, self.one(40)).shortage(heavy))
-        self.assertIn('memory', room(500, 500, self.one(5, 9, peak=16)).shortage(self.one(5, 9, peak=16)))
+        self.assertIn('CPU', room(0, 500).shortage(self.one(40)))
+        self.assertIn('CPU', room(0, 500, self.one(40)).shortage(heavy))
+        self.assertIn('memory', room(0, 500, self.one(5, 9, peak=16)).shortage(self.one(5, 9, peak=16)))
+
+    def test_a_short_job_past_its_limit_does_not_hold_the_queue_while_cores_are_free(self):
+        # As seen on 20 cores: a lint waited behind a check that once peaked at 17 cores, load 6.
+        def room(load):
+            r = self.room([self.one(4.6, peak=17.4, started=time.time() - 3000)])
+            machine = r.s.dc.machine()
+            r.s.dc.machine = lambda: dict(machine, load=[load, 0, 0])
+            return r
+        lint = self.one(4.1, peak=5, waited=1200)
+        self.assertEqual(room(6).shortage(lint), '')
+        self.assertIn('CPU', room(17).shortage(lint))
 
     def test_light_jobs_only_wait_for_a_large_job_short_of_memory(self):
         room = self.room([self.one(12, 9)])
@@ -355,7 +368,7 @@ time.sleep(1.2)
                 jobs = scheduler.read_jobs(root)
             s = types.SimpleNamespace(dc=inspect.dc, usual=job(1, 2, wall=60), pid_namespace=inspect.dc.pid_namespace(),
                                       last_cpu={}, pid=os.getpid(), job_id='me',
-                                      quiet_since=None, quiet_seconds=120)
+                                      settle_seconds=120)
             return scheduler.Room(s, jobs).usage
 
     def waiting(self, **env):
@@ -542,13 +555,13 @@ while Path('../home/ask').exists(): time.sleep(.02)
         for waiting in small:
             self.end(*waiting)
 
-    def test_a_quiet_machine_starts_a_second_heavy_job(self):
+    def test_free_cores_start_a_second_heavy_job(self):
         machine = dict(mem_total=16 * GIB, mem_avail=16 * GIB)
-        self.env['DELI_QUIET_SECONDS'] = '1'
+        self.env['DELI_SETTLE_SECONDS'] = '1'
         for name in ('h1', 'h2'):
             self.measured(name, 5, 16)
         pretend = Path(self.env['PRETEND'])
-        pretend.write_text(json.dumps(dict(machine, load=[12, 1, 1])))
+        pretend.write_text(json.dumps(dict(machine, load=[16, 1, 1])))
         first = self.go('h1')
         self.wait_running(first)
         second = self.go('h2')

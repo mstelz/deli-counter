@@ -144,8 +144,9 @@ next run doesn't need one.
   them, must fit in the machine's cores. Jobs peak briefly and rarely at once, so reserving every
   peak would waste most of the machine. On 20 cores, two jobs that average 5 cores and peak at 16
   run one after the other, and either runs beside one that averages 2 and peaks at 8.
-- **When the machine is quiet,** the CPU rule steps aside: once the load has been under half the
-  cores for 2 minutes and nothing has started in that time, a job that waits only for CPU starts.
+- **When cores are really free,** the CPU rule steps aside: a job that waits only for CPU starts
+  once the machine's load plus the job's own average fits in the cores. The load is slow to show a
+  new job, so for its first 2 minutes a running job's average counts on top.
 - **Memory:** 120% of the measured peak, or the estimate as given.
 - **More than the whole machine** means the job runs, but on its own.
 
@@ -294,7 +295,7 @@ Scheduling settings, inherited by each invocation:
 | --- | --- | --- |
 | `DELI_PRIORITY` | `normal` | Priority when `--priority` is not given. |
 | `DELI_AGING_SECONDS` | `1800` | How long a job can wait before new higher-priority jobs stop going ahead of it. Use the same setting across callers. |
-| `DELI_QUIET_SECONDS` | `120` | How long the machine must be less than half busy before a job that waits only for CPU starts. |
+| `DELI_SETTLE_SECONDS` | `120` | How long a running job's average CPU counts on top of the load, when deli checks whether cores are free. |
 | `DELI_LIGHT_SLOTS` | `2` | Maximum concurrent light runs. Use the same setting across callers. |
 | `DELI_MEMORY_FRACTION` | `0.9` | Fraction of RAM available for reservations; the remainder is headroom. Use the same setting across callers. |
 | `DELI_UNKNOWN_MEMORY_MIB` | `512` | Initial reservation in MiB for commands without measurements; a positive integer. Measured commands use 120% of their worst recorded peak instead. |
