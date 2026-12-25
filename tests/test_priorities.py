@@ -1,6 +1,7 @@
 """Priority, reordering, pausing and fleetctl pass-through. Isolated queues only."""
 import fcntl
 import importlib.util
+import json
 import os
 from pathlib import Path
 import pty
@@ -11,6 +12,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import termios
 import threading
 import time
@@ -69,6 +71,46 @@ class OrderTests(unittest.TestCase):
                 self.assertTrue(all(j['ticket'] == int(j['id']) for j in order if 'seq' not in j))
                 self.assertEqual(scheduler.in_order(order), order)
                 self.assertEqual(len({j['ticket'] for j in order}), len(order))
+
+
+class BesideTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        subprocess.run(['git', 'init', '-q', self.root], check=True)
+        self.package('.', lint='oxlint src', all='pnpm -r typecheck', typecheck='pnpm -r run typecheck',
+                     both='oxlint && tsc --noEmit', fix='oxlint --fix', turbo='turbo run lint', piped='oxlint | tee log',
+                     build='tsc -p .', loop='pnpm loop')
+        self.package('web', '@x/web', typecheck='tsc -p tsconfig.json --noEmit')
+        self.package('api', '@x/api', typecheck='tsrs --noEmit', lint='eslint .', prelint='node build.mjs')
+
+    def package(self, folder, name='root', **scripts):
+        (self.root / folder).mkdir(exist_ok=True)
+        (self.root / folder / 'package.json').write_text(json.dumps(dict(name=name, scripts=scripts)))
+
+    def lane(self, command, folder='.'):
+        return base.inspect.beside(command.split(), str(self.root / folder))
+
+    def test_commands_that_only_read(self):
+        for command, lane in (
+                ('eslint .', 'lint'), ('pnpm exec oxlint a.ts b.ts', 'lint'), ('npx prettier --check .', 'lint'),
+                ('tsc --noEmit -p .', 'types'), ('pnpm lint', 'lint'), ('npm run lint', 'lint'),
+                ('pnpm run both', 'types'), ('pnpm all', 'types'), ('pnpm typecheck', 'types'),
+                ('corepack pnpm --fail-if-no-match --filter web --filter @x/api run typecheck', 'types'),
+                ('npm run typecheck -w @x/web', 'types'), ('pnpm run lint src/a.ts', 'lint'),
+                ('/usr/bin/python3 -I -B /fleet/mcp/admitted.py pnpm lint', 'lint')):
+            self.assertEqual(self.lane(command), lane, command)
+        self.assertEqual(self.lane('pnpm typecheck', 'web'), 'types')
+
+    def test_anything_that_may_write_or_is_unclear_waits(self):
+        for command in ('eslint --fix .', 'eslint . --cache', 'eslint -o out.txt .', 'prettier .', 'prettier --write .',
+                        'tsc', 'tsc -b --noEmit', 'tsc --noEmit false', 'tsc --noEmit --watch', 'pnpm fix', 'pnpm turbo',
+                        'pnpm piped', 'pnpm build', 'pnpm loop', 'pnpm lint --fix', 'npm run lint -- --fix', 'npm lint',
+                        'pnpm -r lint', 'pnpm --filter ./web typecheck', 'pnpm --filter web... typecheck',
+                        'pnpm --filter nobody typecheck', 'pnpm missing', 'pnpm -C web typecheck', 'pnpm test', 'pnpm', 'cargo clippy',
+                        './gradlew lint', 'bash -c oxlint', 'python3 -I -B', 'python3 -I -B admitted.py'):
+            self.assertIsNone(self.lane(command), command)
 
 
 class PriorityTests(base.QueueTests):
@@ -167,6 +209,31 @@ class PriorityTests(base.QueueTests):
         time.sleep(.6)
         jobs += [self.queue_up(name, '--priority', 'high') for name in ('h2', 'h3')]
         self.assertEqual(self.drain(*jobs), ['first', 'h1', 'n', 'h2', 'h3'])
+
+    def test_linters_run_beside_a_test_but_take_turns_with_each_other(self):
+        self.env['DELI_QUEUE_SLOTS'] = '4'
+        tools = self.root / 'tools'
+        tools.mkdir()
+        for tool in ('oxlint', 'tsc'):
+            (tools / tool).write_text('#!/bin/sh\nwhile [ ! -e "$1.go" ]; do sleep .02; done\n')
+            (tools / tool).chmod(0o755)
+        test = self.queue_up('test', cwd='shared', wait=True)
+        self.wait_for(lambda: len(self.active()) == 1)
+        lint = self.spawn([ROOT / 'deli', '--', tools / 'oxlint', 'one'], 'shared')
+        types = self.spawn([ROOT / 'deli', '--', tools / 'tsc', 'one', '--noEmit'], 'shared')
+        self.wait_for(lambda: len(self.active()) == 3)
+        again = self.spawn([ROOT / 'deli', '--', tools / 'oxlint', 'two'], 'shared')
+        other = self.queue_up('other', cwd='shared')
+        for child in (again, other):
+            self.wait_for(lambda: 'waiting for its checkout' in self.reason_of(child))
+        (self.root / 'shared' / 'two.go').touch()
+        (self.root / 'shared' / 'one.go').touch()
+        for child in (lint, types, again):
+            self.finish(child)
+        self.assertIn('waiting for its checkout', self.reason_of(other))
+        self.release('shared')
+        self.finish(test)
+        self.finish(other)
 
     def test_high_priority_takes_the_checkout_from_a_waiting_job(self):
         first = self.busy_queue()

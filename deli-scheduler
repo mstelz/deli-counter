@@ -235,7 +235,9 @@ def job_processes(dc, here, jobs, own=None):
     left = [pid for pid, (job_id, _) in owner.items() if job_id not in live]
     if left:
         dc.forget_checkouts(procs)
-        running = {dc.checkout_of(j['pid']): j['id'] for j in jobs if j['active'] and j['pid'] in pids}
+        # A linter or type checker beside another job in the checkout is not what a daemon works for.
+        running = {dc.checkout_of(j['pid']): j['id'] for j in sorted(jobs, key=lambda j: not j.get('beside'))
+                   if j['active'] and j['pid'] in pids}
         running.pop(None, None)
         taken = dc.adopted(procs, {pid: owner[pid] for pid in left}, running)
         owner.update({pid: (job_id, True) for pid, job_id in taken.items()})
@@ -390,7 +392,10 @@ class Scheduler:
             checkout = subprocess.check_output(['git', 'rev-parse', '--show-toplevel'], stderr=subprocess.DEVNULL, text=True).strip()
         except (OSError, subprocess.CalledProcessError):
             checkout = os.getcwd()
-        self.checkout = self.root / ('worktree-' + hashlib.sha1(checkout.encode()).hexdigest()[:12] + '.lock')
+        # Linters and type checkers only read the checkout. Each kind takes turns with itself only.
+        self.beside = getattr(self.inspect, 'beside', lambda _: None)(argv)
+        self.checkout = self.root / ('worktree-' + hashlib.sha1(checkout.encode()).hexdigest()[:12] +
+                                     (f'-{self.beside}' if self.beside else '') + '.lock')
         identity = f"pid {self.pid} {self.job_id} {self.pid_namespace or '-'}"
         self.desc = f'{identity} · {label or os.path.basename(checkout)} · {time.strftime("%H:%M:%S")} · {shlex.join(argv)}'
         self.checkout_lock = None
@@ -504,7 +509,7 @@ class Scheduler:
             job = dict(id=self.job_id, pid=self.pid, pid_namespace=self.pid_namespace, ticket=seq, seq=seq,
                        since=time.time(), priority=self.priority, paused=False,
                        lane='light' if self.light else 'slot', active=False,
-                       ready=False, checkout=str(self.checkout), **self.need)
+                       ready=False, checkout=str(self.checkout), beside=self.beside, **self.need)
             # Exclusive creation cannot truncate an existing lease or wait on one.
             self.lease = open(self.jobfile, 'x+')
             fcntl.flock(self.lease, fcntl.LOCK_EX | fcntl.LOCK_NB)

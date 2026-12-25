@@ -7,7 +7,8 @@
 #
 # Two locks, taken in this order:
 #   1. per checkout (git toplevel, else cwd): agents in one checkout often share state (a test
-#      database, build output), so two heavy runs there must never overlap;
+#      database, build output), so two heavy runs there must never overlap (the Python scheduler
+#      lets linters and type checkers run beside them);
 #   2. one of N machine-wide slots under /tmp/deli-queue.
 # Locks are flock(1) locks: the kernel releases them when the process exits, killed or not, so a
 # dead run never leaves a stale lock behind.

@@ -14,7 +14,7 @@ This is a small fix for that:
 What it does:
 
 - **Slots:** only as many heavy commands run at once as you allow, in a fair order. Two runs in
-  one git checkout never overlap.
+  one git checkout never overlap, except [linters and type checkers](#beside-other-commands).
 - **[Room for each job](#room-for-each-job):** a command starts only when its CPU and memory fit
   beside what is already running.
 - **[Measuring](#measuring-a-command-deli-inspect):** deli learns what your commands really use.
@@ -209,7 +209,8 @@ still waits for the checkout lock if it runs in a different checkout.
   dashboard explain whether a command is waiting for its checkout, its turn, memory, CPU, a slot,
   or the light allowance.
 - Two runs in the same git checkout never overlap, even if slots are free. Agents in one
-  checkout often share a test database or build folder.
+  checkout often share a test database or build folder. The one exception is
+  [linters and type checkers](#beside-other-commands).
 - The locks go away when the process dies, even if it's killed, so a crashed run never jams
   the queue.
 - Changing the slot count takes effect within a few seconds. Lowering it doesn't stop anything
@@ -396,6 +397,22 @@ job-ID-based queue versions. Once the queue is idle, clear abandoned job, wait, 
 metadata from the outgoing version. Keep the queue directory and the shared lock files in place.
 Command profiles live apart from the queue in `~/.local/state/deli`, because they must outlast a
 reboot.
+
+## Beside other commands
+
+Linters and type checkers only read the checkout, so with Python available they don't wait for a
+test or build there, and it doesn't wait for them. They still need memory, CPU and a slot. In one
+checkout, one lint and one typecheck can run at a time.
+
+- **Lint:** `eslint`, `oxlint` and `prettier --check`.
+- **Typecheck:** `tsc`, `tsrs` and `vue-tsc` with `--noEmit`.
+- **Package scripts** that run only those, such as `pnpm lint` or `pnpm --filter web run typecheck`.
+  deli reads the script in `package.json` each time.
+
+Anything else waits for the checkout as before. That includes options that write, such as `--fix`,
+`--cache` or `--build`, scripts with a `pre` or `post` step, and scripts deli can't follow, such as
+`turbo run lint`. A check that runs beside a build that rewrites source files can see them half-written.
+`deli-inspect needs -- <command>` shows the decision as `beside`.
 
 ## Reliability checks
 

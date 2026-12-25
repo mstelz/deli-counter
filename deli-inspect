@@ -193,6 +193,163 @@ def place_of(cwd):
     return os.path.realpath(os.path.join(cwd, common)) + ":" + prefix
 
 
+# ---------------------------------------------------------------- commands that only read the checkout
+
+LINTERS = {"eslint", "oxlint", "prettier"}
+TYPECHECKERS = {"tsc", "tsrs", "vue-tsc"}
+# Options that write to the checkout, build it, or never finish.
+WRITES = re.compile(r"--(fix.*|write|cache.*|output-file.*|init|suppress-.*|prune-.*|build|watch.*|generate.*)|"
+                    r"-[a-zA-Z]*[bow][a-zA-Z]*", re.I)
+RUNNER_FLAGS = {"--fail-if-no-match", "--if-present", "--no-bail", "--silent", "-s"}
+
+
+def beside(argv, cwd=None):
+    """'lint' or 'types' if the command only reads its checkout, so it may run beside other
+    commands there, else None. A package script counts only if all it runs does."""
+    lanes = set()
+    try:
+        if not reads(list(argv), cwd or os.getcwd(), lanes, set()):
+            return None
+    except (OSError, ValueError, TypeError, IndexError, AttributeError, subprocess.SubprocessError):
+        return None
+    # Type checkers may keep a build info file, so those take turns.
+    return "types" if "types" in lanes else "lint" if lanes else None
+
+
+def reads(argv, cwd, lanes, seen):
+    # Fleet starts local commands through its own small program.
+    if argv[1:3] == ["-I", "-B"] and argv[3:] and os.path.basename(argv[3]) == "admitted.py":
+        argv = argv[4:]
+    if argv[:1] == ["corepack"]:
+        argv = argv[1:]
+    if not argv:
+        return False
+    name, args = os.path.basename(argv[0]), argv[1:]
+    if name in ("pnpm", "npm"):
+        return reads_script(name, args, cwd, lanes, seen)
+    if name == "npx":
+        return bool(args) and os.path.basename(args[0]) in LINTERS | TYPECHECKERS and reads(args, cwd, lanes, seen)
+    if name not in LINTERS | TYPECHECKERS or any(WRITES.fullmatch(a.split("=")[0]) for a in args):
+        return False
+    if name in TYPECHECKERS:
+        at = [i for i, a in enumerate(args) if a.lower() == "--noemit"]
+        if len(at) != 1 or args[at[0] + 1:at[0] + 2] == ["false"]:
+            return False
+    if name == "prettier" and not {"--check", "-c"} & set(args):
+        return False
+    lanes.add("types" if name in TYPECHECKERS else "lint")
+    return True
+
+
+def reads_script(runner, args, cwd, lanes, seen):
+    """Whether `pnpm lint`, `pnpm --filter web run typecheck` and the like only read."""
+    wanted, every, words = [], False, []
+    args = list(args)
+    while args:
+        arg = args.pop(0)
+        option, _, value = arg.partition("=")
+        if words and words != ["run"]:
+            words.append(arg)  # after the script's name everything is its own, except for npm
+        elif option in ("--filter", "-F") if runner == "pnpm" else option in ("--workspace", "-w"):
+            wanted.append(value or args.pop(0))
+        elif arg in ("--recursive", "-r") and runner == "pnpm" or arg == "--workspaces" and runner == "npm":
+            every = True
+        elif option == "--workspace-concurrency" and value or arg in RUNNER_FLAGS:
+            pass
+        elif arg.startswith("-"):
+            return False
+        else:
+            words.append(arg)
+    if words[:1] == ["run"]:
+        words = words[1:]
+    elif runner == "pnpm" and words[:1] == ["exec"]:
+        return not wanted and not every and reads(words[1:], cwd, lanes, seen)
+    elif runner == "npm":
+        return False  # `npm lint` is no script
+    if not words:
+        return False
+    script, extra = words[0], words[1:]
+    if runner == "npm":
+        while extra and extra[0] != "--":
+            option, _, value = extra.pop(0).partition("=")
+            if option in ("--workspace", "-w"):
+                wanted.append(value or extra.pop(0))
+            elif option == "--workspaces":
+                every = True
+            elif option not in RUNNER_FLAGS:
+                return False
+    if extra[:1] == ["--"]:
+        extra = extra[1:]
+    for folder, scripts in packages(cwd, wanted, every):
+        if script not in scripts:
+            continue
+        if {"pre" + script, "post" + script} & set(scripts):
+            return False
+        if (folder, script) in seen:
+            continue
+        seen.add((folder, script))
+        parts = steps(scripts[script])
+        if not parts:
+            return False
+        parts[-1] += extra
+        if not all(reads(part, folder, lanes, seen) for part in parts):
+            return False
+    return True
+
+
+def steps(script):
+    """The commands of a script like `a && b`, or None if the shell would do anything else."""
+    if re.search(r"[$`\\\n#]", script):
+        return None
+    words = shlex.shlex(script, posix=True, punctuation_chars=True)
+    words.whitespace_split = True
+    parts = [[]]
+    for word in words:
+        if word == "&&":
+            parts.append([])
+        elif re.fullmatch(r"[();<>|&]+", word):
+            return None
+        else:
+            parts[-1].append(word)
+    return parts if all(parts) else None
+
+
+def packages(cwd, wanted, every):
+    """(folder, scripts) of each package the options choose. ValueError if that is unclear."""
+    def read(path):
+        with open(path) as f:
+            return json.load(f)
+    if not wanted and not every:
+        folder = cwd
+        while not os.path.isfile(os.path.join(folder, "package.json")):
+            if folder == os.path.dirname(folder):
+                raise ValueError("no package.json")
+            folder = os.path.dirname(folder)
+        return [(folder, read(os.path.join(folder, "package.json")).get("scripts", {}))]
+    root = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=cwd, check=True, timeout=5,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True).stdout.rstrip("\n")
+    files = subprocess.run(["git", "ls-files", "-z", "-co", "--exclude-standard", "--", "package.json", "*/package.json"],
+                           cwd=root, check=True, timeout=5, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           universal_newlines=True).stdout.split("\0")
+    found = []
+    for path in filter(None, files):
+        path = os.path.join(root, path)
+        if os.path.isfile(path):
+            row = read(path)
+            found.append((os.path.dirname(path), row.get("name") or "", row.get("scripts", {})))
+    if every:
+        return [(folder, scripts) for folder, _, scripts in found]
+    chosen = []
+    for name in wanted:
+        if not re.fullmatch(r"(@[\w.-]+/)?\w[\w.-]*", name):
+            raise ValueError("a filter this does not know")
+        match = [p for p in found if p[1] == name] or [p for p in found if p[1].endswith("/" + name)]
+        if not match:
+            raise ValueError("no such package")
+        chosen += [(folder, scripts) for folder, _, scripts in match]
+    return chosen
+
+
 # ---------------------------------------------------------------- measuring a run
 
 
@@ -483,7 +640,7 @@ def cmd_needs(args):
     except ValueError as e:
         sys.exit(f"deli: {e}")
     print(json.dumps(dict({k: need[k] for k in ("source", "cpu", "peak", "memory", "wall")}, **size,
-                          **{"class": judge(need["own"], size)[0]})))
+                          **{"class": judge(need["own"], size)[0], "beside": beside(argv)})))
     return 0
 
 
